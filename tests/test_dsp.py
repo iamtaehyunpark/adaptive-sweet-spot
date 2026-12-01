@@ -321,3 +321,263 @@ def test_follow_carries_the_object_with_the_listener():
     right = heard("tracking", yaw=90.0, obj=np.array([1.0, 0.0, 0.2]))  # placed to the right
     assert np.allclose(right, you + [0, -1.0, 0.2], atol=1e-9)       # -> behind in the room
     assert np.allclose(heard("static", yaw=90.0), placed)            # Static ignores the head
+
+
+def test_spatial_gains_spread_activates_all_mains():
+    from dsp.panner import spatial_gains, vbap_gains
+
+    lay = Layout.from_config(SPEAKERS)
+    obj = (0.4, 1.4, 0.0)
+    g0 = spatial_gains(lay, (0, 0, 0), obj, spread=0.0)
+    assert np.allclose(g0, vbap_gains(lay, (0, 0, 0), obj))
+    assert (g0 > 1e-6).sum() <= 2
+
+    g_wide = spatial_gains(lay, (0, 0, 0), obj, spread=0.5)
+    mains = ~lay.lfe
+    assert (g_wide[mains] > 1e-4).all()  # all 5 mains active
+    assert g_wide[lay.lfe].max() == 0.0
+    assert np.linalg.norm(g_wide) == pytest.approx(np.linalg.norm(g0), rel=1e-5)
+
+
+def test_bass_manager_routes_lows_to_lfe_only():
+    from dsp.filters import BassManager
+
+    bm = BassManager(FS, crossover_hz=80.0)
+    t = np.arange(FS // 2)
+    low = np.sin(2 * math.pi * 40.0 * t / FS).astype(np.float32)
+    high = np.sin(2 * math.pi * 1000.0 * t / FS).astype(np.float32)
+
+    x_low = np.zeros((len(t), 6), np.float32)
+    x_low[:, 0] = low
+    y_low = bm.process(x_low)
+    assert y_low[4000:, 3].std() > 0.2  # 40 Hz reaches LFE
+
+    bm.reset()
+    x_high = np.zeros((len(t), 6), np.float32)
+    x_high[:, 0] = high
+    y_high = bm.process(x_high)
+    assert y_high[4000:, 3].std() < 0.01  # 1 kHz rejected from LFE
+
+
+def test_upmixer_populates_all_mains_for_stereo():
+    from dsp.filters import Upmixer
+
+    up = Upmixer(FS)
+    t = np.arange(4096)
+    x = np.zeros((len(t), 6), np.float32)
+    x[:, 0] = np.sin(2 * math.pi * 300 * t / FS)
+    x[:, 1] = np.sin(2 * math.pi * 500 * t / FS)
+
+    y_off = up.process(x, in_channels=2, mode="off")
+    assert np.allclose(y_off[:, [2, 4, 5]], 0.0)
+
+    y_sur = up.process(x, in_channels=2, mode="surround")
+    for ch in (0, 1, 2, 4, 5):
+        assert y_sur[1000:, ch].std() > 0.05
+
+
+def test_speaker_test_signal_isolates_single_channel():
+    from dsp.sources import NAMES, TestSignal
+
+    src = TestSignal("speaker", FS, speaker="SR")
+    y = src.read(2048)
+    sr = NAMES.index("SR")
+    assert y[:, sr].std() > 0.05
+    others = [i for i in range(6) if i != sr]
+    assert np.allclose(y[:, others], 0.0)
+
+
+def test_file_source_pause_and_seek(tmp_path):
+    import soundfile as sf
+    from dsp.sources import FileSource
+
+    p = tmp_path / "tone.wav"
+    data = np.sin(2 * math.pi * 440 * np.arange(FS * 2) / FS).astype(np.float32)[:, None]
+    sf.write(p, data, FS)
+    src = FileSource(p, loop=True)
+    try:
+        assert src.duration_s == pytest.approx(2.0, abs=0.02)
+        src.paused = True
+        assert np.allclose(src.read(512), 0.0)
+        src.paused = False
+        src.seek(1.0)
+        assert src.info()["position_s"] == pytest.approx(1.0, abs=0.05)
+    finally:
+        src.close()
+
+
+def test_3d_distance_elevation_and_haas_delays():
+    from dsp.panner import elevation_deg, object_delays, vbap_gains
+
+    lay = Layout.from_config(SPEAKERS)
+    g_ear = vbap_gains(lay, (0, 0, 0), (0.0, 1.5, 0.0))
+    g_high = vbap_gains(lay, (0, 0, 0), (0.0, 1.5, 1.5))
+    assert np.linalg.norm(g_high) < np.linalg.norm(g_ear)  # 3D distance attenuation
+
+    assert elevation_deg((0, 0, 0), (0, 1.5, 1.5)) == pytest.approx(45.0, abs=0.1)
+    assert elevation_deg((0, 0, 0), (0, 1.5, -1.5)) == pytest.approx(-45.0, abs=0.1)
+
+    d = object_delays(lay, (0, 0, 0), (0.0, 1.5, 0.0), max_haas_s=0.0015)
+    mains = ~lay.lfe
+    assert d[mains].min() == pytest.approx(0.0)
+    assert d[mains][lay.names.index("FC")] == pytest.approx(0.0)  # front center fires first
+    assert d[mains][lay.names.index("SL")] > 0.001  # rear surrounds lag
+
+
+def test_spatial_cue_filter_and_early_reflections():
+    from dsp.filters import EarlyReflections, SpatialCueFilter
+
+    t = np.arange(FS // 4)
+    hi = np.sin(2 * math.pi * 10000.0 * t / FS).astype(np.float32)
+
+    f_up = SpatialCueFilter(FS)
+    y_up = f_up.process(hi, distance_m=1.5, elev_deg=45.0)
+    f_dn = SpatialCueFilter(FS)
+    y_dn = f_dn.process(hi, distance_m=1.5, elev_deg=-45.0)
+    assert y_up[2000:].std() > y_dn[2000:].std()  # +z brighter than -z
+
+    f_far = SpatialCueFilter(FS)
+    y_far = f_far.process(hi, distance_m=5.0, elev_deg=0.0)
+    assert y_far[2000:].std() < y_up[2000:].std()  # air absorption
+
+    er = EarlyReflections(FS)
+    assert np.allclose(er.process(hi, mix=0.0), 0.0)
+    bed = er.process(hi, mix=0.2)
+    for ch in (0, 1, 2, 4, 5):
+        assert bed[2000:, ch].std() > 0.005
+
+
+def test_allrad_and_mdap_multichannel_panning():
+    from dsp.panner import allrad_gains, mdap_gains
+
+    lay = Layout.from_config(SPEAKERS)
+    mains = ~lay.lfe
+    obj = (0.3, 1.4, 0.0)
+
+    g_low, g_high = allrad_gains(lay, (0, 0, 0), obj, spread=0.2)
+    assert g_low[lay.lfe].max() == 0.0 and g_high[lay.lfe].max() == 0.0
+    assert (np.abs(g_low[mains]) > 1e-4).sum() >= 3
+    assert (g_high[mains] > 1e-4).sum() >= 3
+    assert np.linalg.norm(g_low) == pytest.approx(np.linalg.norm(g_high), rel=1e-4)
+
+    g_mdap = mdap_gains(lay, (0, 0, 0), obj, spread=0.5)
+    assert (g_mdap[mains] > 1e-4).sum() >= 3
+    assert g_mdap[lay.lfe].max() == 0.0
+
+
+def test_dual_band_crossover_is_complementary():
+    from dsp.filters import DualBandCrossover
+
+    xover = DualBandCrossover(FS, 700.0)
+    rng = np.random.default_rng(7)
+    x = rng.standard_normal(4096).astype(np.float32) * 0.2
+    low, high = xover.split(x)
+    assert np.allclose(low + high, x, atol=1e-6)
+
+
+def test_upmixer_preserves_stereo_mirror_symmetry_and_input():
+    from dsp.filters import Upmixer
+
+    x = np.random.default_rng(10).normal(0, 0.1, (2048, 6)).astype(np.float32)
+    x[:, 2:] = 0
+    original = x.copy()
+    swap = [1, 0, 2, 3, 5, 4]
+    left = Upmixer(FS).process(x, 2)
+    right = Upmixer(FS).process(x[:, swap], 2)
+    assert np.array_equal(x, original)
+    assert np.allclose(left[:, swap], right, atol=1e-7)
+
+
+def _wait_for(predicate):
+    import time
+
+    deadline = time.monotonic() + 2
+    while not predicate():
+        if time.monotonic() >= deadline:
+            pytest.fail("file reader did not reach expected state")
+        time.sleep(0.005)
+
+
+def test_file_end_tracks_audible_playhead_and_seek_replays(tmp_path):
+    import soundfile as sf
+    from dsp.sources import FileSource
+
+    path = tmp_path / "short.wav"
+    sf.write(path, np.full(1000, 0.2, np.float32), FS, subtype="FLOAT")
+    src = FileSource(path, loop=False)
+    try:
+        _wait_for(lambda: src._eof)
+        assert not src.info()["ended"]  # reader EOF is not playback EOF
+        assert np.allclose(src.read(1000)[:, 2], 0.2)
+        assert src.info()["ended"]
+        src.seek(0)
+        _wait_for(lambda: src._buffered == 1000)
+        assert not src.info()["ended"]
+        assert np.allclose(src.read(1000)[:, 2], 0.2)
+        src.seek(src.duration_s)
+        _wait_for(lambda: src.ended)
+        assert src.position_frames == src.total_frames
+    finally:
+        src.close()
+
+
+def test_disabling_loop_discards_prefetched_repeats(tmp_path):
+    import soundfile as sf
+    from dsp.sources import FileSource
+
+    path = tmp_path / "loop.wav"
+    sf.write(path, np.full(1000, 0.2, np.float32), FS, subtype="FLOAT")
+    src = FileSource(path, loop=True)
+    try:
+        _wait_for(lambda: src._buffered >= FS)
+        src.read(400)
+        src.loop = False
+        _wait_for(lambda: src._eof)
+        y = src.read(1000)
+        assert np.allclose(y[:600, 2], 0.2)
+        assert np.allclose(y[600:], 0)
+        assert src.ended
+    finally:
+        src.close()
+
+
+@pytest.mark.parametrize("channels,frames", [(1, 0), (4, 100), (8, 100)])
+def test_file_source_rejects_empty_and_ambiguous_layouts(tmp_path, channels, frames):
+    import soundfile as sf
+    from dsp.sources import FileSource
+
+    path = tmp_path / "unsupported.wav"
+    sf.write(path, np.zeros((frames, channels), np.float32), FS)
+    with pytest.raises(ValueError, match="non-empty mono, stereo"):
+        FileSource(path)
+
+
+@pytest.mark.parametrize("upmix", ["off", "surround", "all"])
+def test_mono_live_input_uses_center_mapping(upmix):
+    from types import SimpleNamespace
+    from dsp.player import Player
+    from dsp.filters import Upmixer
+
+    cfg = {"audio": {"sample_rate": FS, "block_size": 2048, "device": "test"},
+           "speakers": SPEAKERS, "dsp": {**DCFG, "upmix": upmix, "bass_management": "off",
+                                          "render": "speakers", "volume_db": 0}}
+    player = Player(cfg)
+    player.source.name = "input"
+    player.engine.process = lambda x: x
+    mono = np.full((2048, 1), 0.1, np.float32)
+    canonical = np.zeros((2048, 6), np.float32)
+    canonical[:, 2] = mono[:, 0]
+    expected = Upmixer(FS).process(canonical, 1, upmix)
+    output = np.empty_like(canonical)
+    player._callback(mono, output, 2048, None,
+                     SimpleNamespace(output_underflow=False, input_overflow=False))
+    assert np.allclose(output, expected)
+
+
+def test_reflection_bypass_does_not_replay_old_audio():
+    from dsp.filters import EarlyReflections
+
+    room = EarlyReflections(FS)
+    room.process(np.ones(2048, np.float32), mix=0.2)
+    assert np.allclose(room.process(np.zeros(FS, np.float32), mix=0), 0)
+    assert np.max(np.abs(room.process(np.zeros(2048, np.float32), mix=0.2))) < 1e-8

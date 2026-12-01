@@ -16,13 +16,15 @@
 from __future__ import annotations
 
 import json
+import io
 import threading
 import time
 import webbrowser
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
+from uuid import uuid4
 
 import numpy as np
 
@@ -42,6 +44,32 @@ SETUP_CALIB_S = 2.0    # live detections in the last seconds of the countdown ca
 PREVIEW_WIDTH = 640
 PREVIEW_FPS = 15.0
 EVENTS_HZ = 20.0
+MAX_AUDIO_UPLOAD_BYTES = 128 * 1024 * 1024
+
+
+def save_audio_upload(body: bytes, filename: str, directory: Path) -> str:
+    """Validate before writing; give each upload a unique name to preserve files."""
+    import soundfile as sf
+    from dsp.sources import AUDIO_EXTS
+
+    raw_name = Path(unquote(filename)).name
+    safe = "".join(c for c in raw_name if c.isalnum() or c in "._- ").strip() or "upload.wav"
+    suffix = Path(safe).suffix.lower()
+    if suffix not in AUDIO_EXTS:
+        raise ValueError(f"unsupported audio format (use {', '.join(AUDIO_EXTS)})")
+    if not body or len(body) > MAX_AUDIO_UPLOAD_BYTES:
+        raise ValueError("audio upload must be between 1 byte and 128 MiB")
+    try:
+        with sf.SoundFile(io.BytesIO(body)) as audio:
+            if audio.frames == 0 or audio.channels not in (1, 2, 6):
+                raise ValueError("audio must be non-empty mono, stereo, or 6-channel 5.1 (FL FR FC LFE SL SR)")
+    except RuntimeError as exc:
+        raise ValueError(f"cannot decode uploaded audio: {exc}") from exc
+    directory.mkdir(parents=True, exist_ok=True)
+    name = f"{Path(safe).stem[:100]}-{uuid4().hex[:12]}{suffix}"
+    with (directory / name).open("xb") as output:
+        output.write(body)
+    return name
 
 
 def rate(times) -> float:
@@ -607,7 +635,20 @@ def serve(cfg: dict, tracker: LiveTracker | None, port: int = 8765, open_browser
         def do_POST(self):
             path = urlparse(self.path).path
             try:
-                body = self.rfile.read(int(self.headers.get("Content-Length", 0)) or 0)
+                length = int(self.headers.get("Content-Length", 0))
+                if length < 0 or (path == "/api/audio/upload" and length > MAX_AUDIO_UPLOAD_BYTES):
+                    self.close_connection = True
+                    self._send(b'{"ok": false, "error": "invalid or oversized upload (max 128 MiB)"}',
+                               "application/json", 413)
+                    return
+                body = self.rfile.read(length)
+                if path == "/api/audio/upload":
+                    if len(body) != length:
+                        raise ValueError("incomplete audio upload")
+                    name = save_audio_upload(body, self.headers.get("X-Filename", "upload.wav"),
+                                             ROOT / "assets" / "audio")
+                    self._send(json.dumps({"ok": True, "file": name}).encode(), "application/json")
+                    return
                 data = json.loads(body) if body else {}
                 if path == "/api/save":
                     save_speakers(data["speakers"])

@@ -840,6 +840,12 @@ async function dsp(body) {
 }
 
 const dB = (v) => `${v >= 0 ? '+' : ''}${v.toFixed(1)} dB`;
+const fmtTime = (s) => {
+  if (s == null || !Number.isFinite(s)) return '0:00';
+  const m = Math.floor(s / 60);
+  const sec = Math.floor(s % 60);
+  return `${m}:${sec.toString().padStart(2, '0')}`;
+};
 function updateSound(d) {
   dspState = d;
   updateObject(d);
@@ -862,7 +868,7 @@ function updateSound(d) {
   document.querySelectorAll('[data-render]').forEach((b) => b.classList.toggle('on', b.dataset.render === d.active_render));
   document.querySelectorAll('[data-lsn]').forEach((b) => b.classList.toggle('on', (b.dataset.lsn === 'manual') === d.manual));
   $('manualBox').hidden = !d.manual; $('manualHelp').hidden = !d.manual;
-  if (document.activeElement !== $('srcSel')) $('srcSel').value = d.source;
+  if (document.activeElement !== $('srcSel')) $('srcSel').value = d.source === 'speaker' ? 'identify' : d.source;
   const fkey = JSON.stringify(d.files);
   if (fkey !== filesKey) {
     filesKey = fkey;
@@ -872,7 +878,30 @@ function updateSound(d) {
   $('fileSel').hidden = !usesFile;
   $('fileStartBox').hidden = !usesFile;
   const info = d.source_info ?? {};
+  if (info.file && document.activeElement !== $('fileSel')) $('fileSel').value = info.file;
+  $('playerBox').hidden = !usesFile || info.duration_s == null;
+  if (usesFile && info.duration_s != null) {
+    $('playPause').textContent = d.paused || info.ended ? 'Play' : 'Pause';
+    $('optLoop').checked = !!d.loop;
+    $('timeReadout').textContent = `${fmtTime(info.position_s)} / ${fmtTime(info.duration_s)}`;
+    if (document.activeElement !== $('seekBar') && info.duration_s > 0) {
+      $('seekBar').value = Math.round((info.position_s / info.duration_s) * 1000);
+    }
+  }
   $('srcInfo').textContent = info.current ? `playing ${info.current}` : info.file ? `${info.file_channels} ch, ${info.file_rate / 1000} kHz` : '';
+  if (document.activeElement !== $('upmixSel') && d.upmix) $('upmixSel').value = d.upmix;
+  if (document.activeElement !== $('bassSel') && d.bass_management) $('bassSel').value = d.bass_management;
+  if (document.activeElement !== $('panModeSel') && d.pan_mode) $('panModeSel').value = d.pan_mode;
+  if (document.activeElement !== $('panSpread') && d.pan_spread != null) {
+    $('panSpread').value = d.pan_spread;
+    $('panSpreadV').textContent = `${Math.round(d.pan_spread * 100)}%`;
+  }
+  if (document.activeElement !== $('roomReverb') && d.room_reverb != null) {
+    $('roomReverb').value = d.room_reverb;
+    $('roomReverbV').textContent = `${Math.round(d.room_reverb * 100)}%`;
+  }
+  $('optHaas').checked = !!d.haas_pan;
+  $('optElevation').checked = !!d.elevation_eq;
   if (document.activeElement !== $('vol')) { $('vol').value = d.volume_db; $('volV').textContent = `${d.volume_db.toFixed(0)} dB`; }
   $('optLevel').checked = d.level_compensation; $('optEq').checked = d.offaxis_eq; $('optPredict').checked = d.predict; $('optYaw').checked = d.virtual_yaw;
   if (document.activeElement !== $('slewSel')) $('slewSel').value = String(d.slew);
@@ -880,10 +909,16 @@ function updateSound(d) {
 
   $('dspRows').innerHTML = d.speakers.map((s) => {
     const pct = Math.max(0, Math.min(100, (s.peak_db + 60) / 60 * 100));
+    const testing = d.source === 'speaker' && d.test_speaker === s.name;
     return `<tr class="${s.name === info.current ? 'active' : ''}"><td class="name"><span class="swatch" style="background:${hex(COLORS[s.name] ?? 0xffffff)}"></span>${s.name}</td>`
       + `<td class="ro">${s.distance_m.toFixed(2)} m</td><td class="ro">${s.delay_ms.toFixed(2)} ms</td>`
       + `<td class="ro">${dB(s.gain_db)}</td><td class="ro">${s.shelf_db ? dB(s.shelf_db) : '–'}</td>`
-      + `<td><div class="meter" title="${s.peak_db.toFixed(0)} dBFS"><i style="width:${pct}%;background:${s.peak_db > -1 ? '#c92a2a' : '#2f9e44'}"></i></div></td></tr>`;
+      + `<td><div class="meter" title="${s.peak_db.toFixed(0)} dBFS"><i style="width:${pct}%;background:${s.peak_db > -1 ? '#c92a2a' : '#2f9e44'}"></i></div></td>`
+      + `<td style="white-space:nowrap">`
+      + `<button data-spk-test="${s.name}" class="${testing ? 'on' : ''}" title="test ${s.name}" style="padding:1px 5px;font-size:11px">&#9654;</button>`
+      + `<button data-spk-mute="${s.name}" class="${s.muted ? 'on' : ''}" title="mute ${s.name}" style="padding:1px 5px;font-size:11px;margin-left:2px">M</button>`
+      + `<button data-spk-solo="${s.name}" class="${s.solo ? 'on' : ''}" title="solo ${s.name}" style="padding:1px 5px;font-size:11px;margin-left:2px">S</button>`
+      + `</td></tr>`;
   }).join('');
 
   const L = d.latency;
@@ -923,6 +958,68 @@ $('srcSel').addEventListener('change', () => {
 });
 $('fileSel').addEventListener('change', playFile);
 $('fileStart').addEventListener('change', playFile);
+$('uploadBtn').addEventListener('click', () => $('audioUpload').click());
+$('audioUpload').addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  $('uploadBtn').disabled = true;
+  try {
+    const res = await fetch('/api/audio/upload', {
+      method: 'POST',
+      headers: { 'X-Filename': encodeURIComponent(file.name) },
+      body: file,
+    });
+    const data = await res.json().catch(() => ({}));
+    e.target.value = '';
+    if (!res.ok || data.ok === false) {
+      $('dspWarn').hidden = false; $('dspWarn').textContent = data.error ?? 'Upload failed';
+      return;
+    }
+    await dsp({ source: dspState?.source === 'object' ? 'object' : 'file', ...(dspState?.source === 'object' ? { object_signal: 'file' } : {}), file: data.file, start_s: 0 });
+  } catch (err) {
+    $('dspWarn').hidden = false; $('dspWarn').textContent = `Upload failed: ${err.message}`;
+  } finally {
+    e.target.value = '';
+    $('uploadBtn').disabled = false;
+  }
+});
+$('optHaas').addEventListener('change', (e) => dsp({ haas_pan: e.target.checked }));
+$('optElevation').addEventListener('change', (e) => dsp({ elevation_eq: e.target.checked }));
+$('playPause').addEventListener('click', () => {
+  if (dspState?.source_info?.ended) dsp({ seek: 0, paused: false });
+  else dsp({ paused: !dspState?.paused });
+});
+$('optLoop').addEventListener('change', (e) => dsp({ loop: e.target.checked }));
+$('seekBar').addEventListener('change', () => {
+  const dur = dspState?.source_info?.duration_s;
+  if (dur > 0) dsp({ seek: (+$('seekBar').value / 1000) * dur });
+});
+$('upmixSel').addEventListener('change', (e) => dsp({ upmix: e.target.value }));
+$('bassSel').addEventListener('change', (e) => dsp({ bass_management: e.target.value }));
+$('panModeSel').addEventListener('change', (e) => dsp({ pan_mode: e.target.value }));
+$('panSpread').addEventListener('input', () => {
+  const v = +$('panSpread').value;
+  $('panSpreadV').textContent = `${Math.round(v * 100)}%`;
+  dsp({ pan_spread: v });
+});
+$('roomReverb').addEventListener('input', () => {
+  const v = +$('roomReverb').value;
+  $('roomReverbV').textContent = `${Math.round(v * 100)}%`;
+  dsp({ room_reverb: v });
+});
+$('dspRows').addEventListener('click', (e) => {
+  const test = e.target.closest('[data-spk-test]');
+  if (test) {
+    const sp = test.dataset.spkTest;
+    if (dspState?.source === 'speaker' && dspState?.test_speaker === sp) dsp({ source: 'off' });
+    else dsp({ source: 'speaker', test_speaker: sp });
+    return;
+  }
+  const mute = e.target.closest('[data-spk-mute]');
+  if (mute) { dsp({ toggle_mute: mute.dataset.spkMute }); return; }
+  const solo = e.target.closest('[data-spk-solo]');
+  if (solo) { dsp({ toggle_solo: solo.dataset.spkSolo }); }
+});
 $('vol').addEventListener('input', () => { $('volV').textContent = `${$('vol').value} dB`; dsp({ volume_db: +$('vol').value }); });
 $('optLevel').addEventListener('change', (e) => dsp({ level_compensation: e.target.checked }));
 $('optEq').addEventListener('change', (e) => dsp({ offaxis_eq: e.target.checked }));

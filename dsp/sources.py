@@ -30,7 +30,8 @@ FL, FR, FC, LFE, SL, SR = range(6)
 MAINS = [FL, FR, FC, SL, SR]
 NAMES = ["FL", "FR", "FC", "LFE", "SL", "SR"]
 IDENTIFY_ORDER = [FL, FC, FR, SR, SL, LFE]
-TEST_KINDS = ["identify", "center", "front", "surround", "clicks"]
+TEST_KINDS = ["identify", "speaker", "center", "front", "surround", "clicks"]
+AUDIO_EXTS = (".wav", ".flac", ".aiff", ".aif", ".ogg", ".mp3", ".caf", ".au")
 NOISE_RMS = 10 ** (-20 / 20)  # -20 dBFS
 
 
@@ -59,17 +60,18 @@ class Silence:
 
 
 class TestSignal:
-    def __init__(self, kind: str, fs: int, step_s: float = 1.5, gap_s: float = 0.4):
+    def __init__(self, kind: str, fs: int, step_s: float = 1.5, gap_s: float = 0.4, speaker: str | None = None):
         if kind not in TEST_KINDS:
             raise ValueError(f"unknown test signal {kind!r}")
         self.name = kind
         self.fs = fs
         self.noise = pink_noise(fs * 8, fs)
-        self.bass = pink_noise(fs * 8, fs, seed=2, lowpass_hz=120) if kind == "identify" else None
+        self.bass = pink_noise(fs * 8, fs, seed=2, lowpass_hz=120) if kind in ("identify", "speaker") else None
         self.pos = 0
         self.step = int(step_s * fs)
         self.gap = int(gap_s * fs)
-        self.current: str | None = None
+        self.speaker = speaker if speaker in NAMES else "FL"
+        self.current: str | None = self.speaker if kind == "speaker" else None
 
     def _loop(self, src: np.ndarray, n: int) -> np.ndarray:
         idx = (self.pos + np.arange(n)) % len(src)
@@ -87,6 +89,11 @@ class TestSignal:
             src = self.bass if ch == LFE else self.noise
             out[:, ch] = self._loop(src, n) * on
             self.current = NAMES[ch]
+        elif kind == "speaker":
+            ch = NAMES.index(self.speaker)
+            src = self.bass if ch == LFE else self.noise
+            out[:, ch] = self._loop(src, n)
+            self.current = self.speaker
         elif kind == "clicks":
             t = (self.pos + np.arange(n)) % (self.fs // 2)
             out[t == 0, :] = 0.5
@@ -100,7 +107,7 @@ class TestSignal:
         return out
 
     def info(self) -> dict:
-        return {"current": self.current} if self.name == "identify" else {}
+        return {"current": self.current} if self.name in ("identify", "speaker") else {}
 
 
 class FileSource:
@@ -116,9 +123,18 @@ class FileSource:
         self._file = sf.SoundFile(str(self.path))
         self.fs = self._file.samplerate
         self.file_channels = self._file.channels
-        self.start_s = max(0.0, min(float(start_s), self._file.frames / self.fs - 1))
-        self._file.seek(int(self.start_s * self.fs))
-        self.loop = loop
+        self.total_frames = int(self._file.frames)
+        if self.total_frames == 0 or self.file_channels not in (1, 2, 6):
+            self._file.close()
+            raise ValueError("audio must be non-empty mono, stereo, or 6-channel 5.1 (FL FR FC LFE SL SR)")
+        self.duration_s = self.total_frames / self.fs
+        self.start_s = max(0.0, min(float(start_s), max(0.0, self.duration_s - 0.1)))
+        start_frame = int(self.start_s * self.fs)
+        self._file.seek(start_frame)
+        self.position_frames = start_frame
+        self._seek_frame: int | None = None
+        self._loop = bool(loop)
+        self.paused = False
         self._chunks: deque = deque()
         self._buffered = 0
         self._lock = threading.Lock()
@@ -126,6 +142,7 @@ class FileSource:
         self._need.set()
         self._running = True
         self.ended = False
+        self._eof = False
         self._thread = threading.Thread(target=self._reader, daemon=True, name="FileSource")
         self._thread.start()
 
@@ -140,24 +157,65 @@ class FileSource:
             out[:, :min(c, CHANNELS)] = x[:, :CHANNELS]
         return out
 
+    def seek(self, seconds: float) -> None:
+        if not np.isfinite(seconds):
+            raise ValueError("seek position must be finite")
+        frame = min(self.total_frames, int(max(0.0, float(seconds)) * self.fs))
+        with self._lock:
+            self._seek_locked(frame)
+        self._need.set()
+
+    def _seek_locked(self, frame: int) -> None:
+        self._seek_frame = frame
+        self.position_frames = frame
+        self._chunks.clear()
+        self._buffered = 0
+        self.ended = False
+        self._eof = False
+
+    @property
+    def loop(self) -> bool:
+        return self._loop
+
+    @loop.setter
+    def loop(self, enabled: bool) -> None:
+        with self._lock:
+            if bool(enabled) == self._loop:
+                return
+            self._loop = bool(enabled)
+            # Read-ahead may already contain the next loop. Refill from the audible
+            # playhead so turning loop off actually stops at the next end.
+            self._seek_locked(self.position_frames)
+        self._need.set()
+
     def _reader(self) -> None:
         while self._running:
             self._need.wait(0.2)
+            self._need.clear()
             while self._running and self._buffered < self.fs:  # keep ~1 s buffered
-                x = self._file.read(self.CHUNK, dtype="float32", always_2d=True)
-                if len(x) == 0:
-                    if not self.loop:
-                        self.ended = True
-                        break
-                    self._file.seek(0)
-                    continue
                 with self._lock:
+                    seek_to = self._seek_frame
+                    self._seek_frame = None
+                if seek_to is not None:
+                    self._file.seek(seek_to)
+                x = self._file.read(self.CHUNK, dtype="float32", always_2d=True)
+                with self._lock:
+                    if self._seek_frame is not None:
+                        continue  # discard stale read if seek happened concurrently
+                    if len(x) == 0:
+                        if not self.loop:
+                            self._eof = True
+                            self.ended = self._buffered == 0
+                            break
+                        self._file.seek(0)
+                        continue
                     self._chunks.append(self._to6(x))
                     self._buffered += len(x)
-            self._need.clear()
 
     def read(self, n: int) -> np.ndarray:
         out = np.zeros((n, CHANNELS), np.float32)
+        if self.paused:
+            return out
         filled = 0
         with self._lock:
             while filled < n and self._chunks:
@@ -170,18 +228,24 @@ class FileSource:
                 else:
                     self._chunks[0] = c[take:]
             self._buffered -= filled
+            self.ended = self._eof and self._buffered == 0
+            if filled > 0:
+                self.position_frames = (self.position_frames + filled) % self.total_frames if self.loop \
+                    else min(self.position_frames + filled, self.total_frames)
         if self._buffered < self.fs // 2:
             self._need.set()
         return out
 
     def info(self) -> dict:
         return {"file": self.path.name, "file_channels": self.file_channels, "file_rate": self.fs,
-                "start_s": self.start_s}
+                "start_s": self.start_s, "position_s": round(self.position_frames / self.fs, 2),
+                "duration_s": round(self.duration_s, 2), "paused": self.paused, "loop": self.loop,
+                "ended": self.ended}
 
     def close(self) -> None:
         self._running = False
         self._need.set()
-        self._thread.join(timeout=1.0)
+        self._thread.join()
         self._file.close()
 
 
@@ -206,9 +270,38 @@ class ObjectSource:
             self.fs = self.file.fs
         self.gains = np.zeros(CHANNELS)
         self._target = np.zeros(CHANNELS)
+        self.gains_low = np.zeros(CHANNELS)
+        self._target_low: np.ndarray | None = None
+        from .delay import DelayBank
+        from .filters import DualBandCrossover, EarlyReflections, SpatialCueFilter
+
+        self._delays = DelayBank(CHANNELS, 0.01, self.fs)
+        self._cue = SpatialCueFilter(self.fs)
+        self._early = EarlyReflections(self.fs)
+        self._xover = DualBandCrossover(self.fs, 700.0)
+        self.distance_m = 1.5
+        self.elev_deg = 0.0
+        self.room_mix = 0.0
+        self.elevation_eq = True
 
     def set_gains(self, gains: np.ndarray) -> None:
         self._target = np.asarray(gains, dtype=float)
+        self._target_low = None
+
+    def set_spatial(self, gains: np.ndarray, delays_s: np.ndarray | None = None,
+                    distance_m: float = 1.5, elev_deg: float = 0.0,
+                    room_mix: float = 0.15, elevation_eq: bool = True,
+                    gains_low: np.ndarray | None = None) -> None:
+        self._target = np.asarray(gains, dtype=float)
+        self._target_low = None if gains_low is None else np.asarray(gains_low, dtype=float)
+        if delays_s is not None:
+            self._delays.set_target(delays_s)
+        else:
+            self._delays.set_target(np.zeros(CHANNELS))
+        self.distance_m = float(distance_m)
+        self.elev_deg = float(elev_deg)
+        self.room_mix = float(room_mix)
+        self.elevation_eq = bool(elevation_eq)
 
     def _mono(self, n: int) -> np.ndarray:
         if self.file is not None:
@@ -223,12 +316,24 @@ class ObjectSource:
         return x
 
     def read(self, n: int) -> np.ndarray:
-        x = self._mono(n)
+        mono = self._mono(n)
         self.pos += n
+        cued = self._cue.process(mono, self.distance_m, self.elev_deg)
+        dry = cued if self.elevation_eq else mono
         ramp = np.arange(1, n + 1)[:, None] / n
         g = self.gains + (self._target - self.gains) * ramp
         self.gains = self._target.copy()
-        return (x[:, None] * g).astype(np.float32)
+        low, high = self._xover.split(dry)  # keep filter history current in every pan mode
+        if self._target_low is not None:
+            g_low = self.gains_low + (self._target_low - self.gains_low) * ramp
+            self.gains_low = self._target_low.copy()
+            panned = (low[:, None] * g_low + high[:, None] * g).astype(np.float32)
+        else:
+            self.gains_low = self.gains.copy()
+            panned = (dry[:, None] * g).astype(np.float32)
+        y = self._delays.process(panned, 0.002)
+        y = y + self._early.process(mono, self.room_mix)
+        return y
 
     def info(self) -> dict:
         info = {"signal": self.signal}

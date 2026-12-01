@@ -25,13 +25,15 @@ import numpy as np
 from config import CONFIG_DIR
 
 from .engine import SteeringEngine
+from .filters import UPMIX_MODES, BassManager, Upmixer
 from .listener import ListenerFilter
 from .geometry import SEAT
-from .panner import vbap_gains
-from .sources import CHANNELS, FileSource, ObjectSource, Silence, TestSignal
+from .panner import PAN_MODES, allrad_gains, elevation_deg, mdap_gains, object_delays, spatial_gains, vbap_gains
+from .sources import AUDIO_EXTS, CHANNELS, NAMES, FileSource, ObjectSource, Silence, TestSignal
 from .virtual import VirtualSurround
 
 RENDERS = ("auto", "speakers", "virtual", "downmix")
+BASS_MODES = ("off", "auto", "on")
 YAW_TAU_S = 0.08
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -109,6 +111,19 @@ class Player:
         self.input_channels = 0
         self.device_info: dict = {}
         self.render = d.get("render", "auto")
+        self.upmix = d.get("upmix", "surround")
+        self.bass_management = d.get("bass_management", "auto")
+        self.pan_mode = d.get("pan_mode", "allrad")
+        self.pan_spread = float(d.get("pan_spread", 0.35))
+        self.room_reverb = float(d.get("room_reverb", 0.15))
+        self.haas_pan = bool(d.get("haas_pan", False))
+        self.elevation_eq = bool(d.get("elevation_eq", True))
+        self.loop = True
+        self.paused = False
+        self.test_speaker = "FL"
+        self.muted: set[str] = set()
+        self.solo: set[str] = set()
+        self.channel_map: list[int] | None = None
         self.engine = self._make_engine(self.fs)
         self.peaks = np.zeros(CHANNELS)
         self.xruns = 0
@@ -143,6 +158,8 @@ class Player:
         self.virtual = VirtualSurround(eng.layout, fs, eng.max_offset_m, eng.c,
                                        offaxis_db=self.dcfg.get("offaxis_max_db", 3.0),
                                        offaxis_full_deg=self.dcfg.get("offaxis_full_deg", 30.0))
+        self.upmixer = Upmixer(fs)
+        self.bass_manager = BassManager(fs, float(self.dcfg.get("crossover_hz", 80.0)))
         return eng
 
     @property
@@ -172,7 +189,8 @@ class Player:
             in_dev = find_device(self.input, "input")
             in_info = sd.query_devices(in_dev if in_dev is not None else sd.default.device[0])
             in_name = in_info["name"]
-            self.input_channels = min(CHANNELS, int(in_info["max_input_channels"]))
+            available = int(in_info["max_input_channels"])
+            self.input_channels = CHANNELS if available >= CHANNELS else min(2, available)
             self.stream = sd.Stream(device=(in_dev, out_dev), channels=(self.input_channels, out_ch), **kw)
         else:
             self.input_channels = 0
@@ -209,7 +227,7 @@ class Player:
                 path = AUDIO_DIR / path
             if not path or not path.exists():
                 raise ValueError(f"file not found: {file}")
-            src = FileSource(path, start_s=start_s)
+            src = FileSource(path, loop=self.loop, start_s=start_s)
         elif name == "input":
             src = Silence()
             src.name = "input"
@@ -221,8 +239,12 @@ class Player:
                 if not path or not path.exists():
                     raise ValueError(f"file not found: {file}")
                 src = ObjectSource(self.engine.fs, "file", path, start_s)
+                if src.file is not None:
+                    src.file.loop = self.loop
             else:
                 src = ObjectSource(self.engine.fs, self.object_signal)
+        elif name == "speaker":
+            src = TestSignal("speaker", self.engine.fs, speaker=self.test_speaker)
         else:
             src = TestSignal(name, self.engine.fs)
         need_restart = (getattr(src, "fs", self.engine.fs) != self.engine.fs) or \
@@ -231,7 +253,10 @@ class Player:
             self.input = self.dcfg.get("input_device") or ""
         if name != "input":
             self.input = None
+        self.paused = False
         with self.lock:
+            self.upmixer.reset()
+            self.bass_manager.reset()
             self.source = src
         if hasattr(old, "close"):
             old.close()
@@ -246,8 +271,79 @@ class Player:
             if kw["render"] not in RENDERS:
                 raise ValueError(f"render must be one of {RENDERS}")
             self.render = kw["render"]
+        if "upmix" in kw:
+            if kw["upmix"] not in UPMIX_MODES:
+                raise ValueError(f"upmix must be one of {UPMIX_MODES}")
+            with self.lock:
+                self.upmix = kw["upmix"]
+                self.upmixer.reset()
+        if "bass_management" in kw:
+            if kw["bass_management"] not in BASS_MODES:
+                raise ValueError(f"bass_management must be one of {BASS_MODES}")
+            with self.lock:
+                self.bass_management = kw["bass_management"]
+                self.bass_manager.reset()
+        if "pan_mode" in kw:
+            if kw["pan_mode"] not in PAN_MODES:
+                raise ValueError(f"pan_mode must be one of {PAN_MODES}")
+            self.pan_mode = kw["pan_mode"]
+        if "pan_spread" in kw:
+            self.pan_spread = float(np.clip(kw["pan_spread"], 0.0, 1.0))
+        if "room_reverb" in kw:
+            self.room_reverb = float(np.clip(kw["room_reverb"], 0.0, 0.5))
+        if "haas_pan" in kw:
+            self.haas_pan = bool(kw["haas_pan"])
+        if "elevation_eq" in kw:
+            self.elevation_eq = bool(kw["elevation_eq"])
         if "volume_db" in kw:
             self.volume_db = float(np.clip(kw["volume_db"], -60, 0))
+        if "paused" in kw:
+            self.paused = bool(kw["paused"])
+            with self.lock:
+                f = getattr(self.source, "file", None) or (self.source if self.source.name == "file" else None)
+                if f is not None:
+                    f.paused = self.paused
+        if "loop" in kw:
+            self.loop = bool(kw["loop"])
+            with self.lock:
+                f = getattr(self.source, "file", None) or (self.source if self.source.name == "file" else None)
+                if f is not None:
+                    f.loop = self.loop
+        if "seek" in kw:
+            with self.lock:
+                f = getattr(self.source, "file", None) or (self.source if self.source.name == "file" else None)
+                if f is not None and hasattr(f, "seek"):
+                    f.seek(float(kw["seek"]))
+        if "test_speaker" in kw:
+            sp = kw["test_speaker"]
+            if sp not in NAMES:
+                raise ValueError(f"unknown speaker {sp!r}")
+            self.test_speaker = sp
+            if kw.get("source") is None:
+                kw["source"] = "speaker"
+        if "muted" in kw:
+            self.muted = set(kw["muted"] or [])
+        if "solo" in kw:
+            self.solo = set(kw["solo"] or [])
+        if "toggle_mute" in kw:
+            sp = kw["toggle_mute"]
+            self.muted.symmetric_difference_update({sp})
+        if "toggle_solo" in kw:
+            sp = kw["toggle_solo"]
+            self.solo.symmetric_difference_update({sp})
+        if "trim" in kw:
+            trims = kw["trim"] or {}
+            speakers = [{**sp, "trim_db": float(np.clip(trims[sp["name"]], -12.0, 12.0))}
+                        if sp["name"] in trims else sp for sp in self.cfg["speakers"]]
+            self.reload_speakers(speakers)
+        if "channel_map" in kw:
+            cm = kw["channel_map"]
+            if cm is None:
+                self.channel_map = None
+            else:
+                if len(cm) != CHANNELS or sorted(int(c) for c in cm) != list(range(CHANNELS)):
+                    raise ValueError(f"channel_map must be a permutation of 0..{CHANNELS - 1}")
+                self.channel_map = [int(c) for c in cm]
         for key in ("offaxis_eq", "level_compensation", "predict", "virtual_yaw"):
             if key in kw:
                 self.dcfg[key] = bool(kw[key])
@@ -322,14 +418,51 @@ class Player:
         self._track()
         with self.lock:
             src = self.source
-        if src.name == "object":
-            src.set_gains(self.object_gains())
-        if indata is not None and src.name == "input":
-            x = np.zeros((frames, CHANNELS), np.float32)
-            x[:, :indata.shape[1]] = indata[:, :CHANNELS]
-        else:
-            x = src.read(frames)
+            if src.name == "object":
+                eng = self.engine
+                ref = eng.listener if eng.mode == "tracking" else SEAT
+                heard = self.object_heard()
+                gains_low = None
+                if self.pan_mode == "allrad":
+                    gl, gh = allrad_gains(eng.layout, ref, heard, spread=self.pan_spread)
+                    gains = np.zeros(CHANNELS)
+                    gains[eng.layout.channels] = gh
+                    gains_low = np.zeros(CHANNELS)
+                    gains_low[eng.layout.channels] = gl
+                else:
+                    gains = self.object_gains()
+                delays = np.zeros(CHANNELS)
+                if self.haas_pan:
+                    delays[eng.layout.channels] = object_delays(eng.layout, ref, heard)
+                dist = float(np.linalg.norm(heard - ref))
+                elev = elevation_deg(ref, heard)
+                src.set_spatial(gains, delays, dist, elev, self.room_reverb, self.elevation_eq, gains_low=gains_low)
+            if indata is not None and src.name == "input":
+                x = np.zeros((frames, CHANNELS), np.float32)
+                if indata.shape[1] == 1:
+                    x[:, 2] = indata[:, 0]  # same canonical mono mapping as FileSource
+                else:
+                    x[:, :indata.shape[1]] = indata[:, :CHANNELS]
+                in_ch = indata.shape[1]
+            else:
+                x = src.read(frames)
+                in_ch = getattr(src, "file_channels", CHANNELS) if src.name == "file" else CHANNELS
+
+            if self.upmix != "off" and in_ch <= 2 and src.name in ("file", "input"):
+                x = self.upmixer.process(x, in_ch, self.upmix)
+
+            has_lfe = (src.name in ("identify", "speaker", "off")) or (
+                src.name in ("file", "input") and in_ch >= 4
+            )
+            if self.bass_management == "on" or (self.bass_management == "auto" and not has_lfe):
+                x = self.bass_manager.process(x)
+
         y = self.engine.process(x) * (10 ** (self.volume_db / 20))
+        if self.muted or self.solo:
+            for i, name in enumerate(self.engine.layout.names):
+                ch = int(self.engine.layout.channels[i])
+                if name in self.muted or (self.solo and name not in self.solo):
+                    y[:, ch] = 0.0
         peak = np.abs(y).max(axis=0)
         self.peaks = np.maximum(peak, self.peaks * 0.9)
         render = self.active_render
@@ -342,6 +475,8 @@ class Player:
             mix = y @ DOWNMIX if out_ch >= 2 else y.mean(axis=1, keepdims=True)
             y = np.zeros((frames, out_ch), np.float32)
             y[:, :mix.shape[1]] = mix
+        elif self.channel_map is not None and out_ch >= CHANNELS:
+            y = y[:, self.channel_map]
         np.clip(y, -1.0, 1.0, out=outdata)
         self.blocks += 1
 
@@ -396,7 +531,15 @@ class Player:
         or the seat (Static / Bypass)."""
         eng = self.engine
         ref = eng.listener if eng.mode == "tracking" else SEAT
-        g = vbap_gains(eng.layout, ref, self.object_heard())
+        heard = self.object_heard()
+        if self.pan_mode == "allrad":
+            _, g = allrad_gains(eng.layout, ref, heard, spread=self.pan_spread)
+        elif self.pan_mode == "mdap":
+            g = mdap_gains(eng.layout, ref, heard, spread=self.pan_spread)
+        elif self.pan_mode == "dbap":
+            g = spatial_gains(eng.layout, ref, heard, spread=self.pan_spread)
+        else:
+            g = vbap_gains(eng.layout, ref, heard)
         out = np.zeros(CHANNELS)
         out[eng.layout.channels] = g
         return out
@@ -405,8 +548,11 @@ class Player:
     def status(self) -> dict:
         st = self.engine.state()
         levels = 20 * np.log10(np.maximum(self.peaks, 1e-5))
-        for s in st["speakers"]:
+        for i, s in enumerate(st["speakers"]):
             s["peak_db"] = round(float(levels[s["channel"]]), 1)
+            s["muted"] = s["name"] in self.muted
+            s["solo"] = s["name"] in self.solo
+            s["trim_db"] = round(float(self.engine.layout.trim_db[i]), 1)
         block_ms = self.block / self.engine.fs * 1000
         out_ms = self.out_latency_s * 1000 + block_ms
         smooth_ms = 2 * self.position_tau_s * 1000  # two cascaded one-pole stages
@@ -416,6 +562,12 @@ class Player:
             "error": self.error,
             "device": self.device_info, "output": self.output,
             "render": self.render, "active_render": self.active_render,
+            "upmix": self.upmix, "bass_management": self.bass_management,
+            "pan_mode": self.pan_mode, "pan_spread": self.pan_spread, "room_reverb": self.room_reverb,
+            "haas_pan": self.haas_pan, "elevation_eq": self.elevation_eq,
+            "paused": self.paused, "loop": self.loop, "test_speaker": self.test_speaker,
+            "muted": sorted(self.muted), "solo": sorted(self.solo),
+            "channel_map": self.channel_map,
             "source": self.source.name, "source_info": self.source.info(),
             "volume_db": self.volume_db,
             "offaxis_eq": self.dcfg.get("offaxis_eq", True),
@@ -436,6 +588,6 @@ class Player:
                         "proc_ms": self.engine.proc_ms,
                         "cpu": float(self.stream.cpu_load) if self.stream is not None else 0.0},
             "xruns": self.xruns,
-            "files": sorted(p.name for p in AUDIO_DIR.glob("*") if p.suffix.lower() in (".wav", ".flac", ".aiff", ".ogg")),
+            "files": sorted(p.name for p in AUDIO_DIR.glob("*") if p.suffix.lower() in AUDIO_EXTS),
         })
         return st

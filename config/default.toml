@@ -90,6 +90,14 @@ mode = "tracking"           # bypass | static (centered on the seat) | tracking 
 volume_db = -12.0           # master volume at start
 virtual_yaw = true          # virtual surround: speakers stay put when you turn your head (camera yaw)
 render = "auto"             # auto | speakers (6-ch DAC) | virtual (virtual surround over stereo/headphones) | downmix
+upmix = "surround"          # off | surround (5.1 matrix for stereo/mono) | all
+bass_management = "auto"    # off | auto (route <80 Hz to LFE when source has no LFE) | on
+crossover_hz = 80.0
+pan_mode = "allrad"         # allrad (dual-band Ambisonics) | mdap | dbap | vbap
+pan_spread = 0.35           # 0 = sharpest, >0 = wider multi-speaker energy distribution
+room_reverb = 0.15          # early reflections mix (0..0.5) for 3D depth/externalization
+haas_pan = false            # optional artistic micro-delays; can color coherent panning
+elevation_eq = true         # heuristic height brightness + distance HF attenuation
 control_port = 9751         # local UDP control (dsp/control.py)
 max_delay_s = 0.04          # delay line length (13.7 m of path)
 slew = 0.002                # max delay change, s per s (= 0.2 % pitch shift, inaudible)

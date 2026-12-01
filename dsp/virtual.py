@@ -78,6 +78,7 @@ class VirtualSurround:
             front = float(v[:2] @ facing) / horiz           # - = behind the head
             lateral = math.asin(min(abs(side), 1.0))       # 0 = ahead/behind, pi/2 = at the side
             rear = REAR_DB * max(0.0, -front) if not self.layout.lfe[i] else 0.0
+            elev_cue = 3.0 * (float(v[2]) / dist) if not self.layout.lfe[i] else 0.0
             # speaker directivity: angle between its axis (aimed at the seat) and the head
             aim = -spk
             cos = float(aim @ v) / (max(np.linalg.norm(aim), 1e-6) * dist) * -1.0
@@ -90,7 +91,7 @@ class VirtualSurround:
                 k = 2 * ch + e
                 delay[k] = d / self.c - self.offset_s
                 gain[k] = min(REF_M / d, 4.0)
-                shelf[k] = directivity + rear + (0.0 if near else SHADOW_DB * math.sin(lateral))
+                shelf[k] = directivity + rear + elev_cue + (0.0 if near else SHADOW_DB * math.sin(lateral))
         return delay, gain, shelf
 
     def process(self, y: np.ndarray, listener, yaw_deg: float = 0.0) -> np.ndarray:
