@@ -42,6 +42,29 @@ def _parent_alive(pid: int) -> bool:
         kernel32.CloseHandle(handle)
 
 
+def _tune_linux_realtime() -> None:
+    """Best-effort real-time priority and performance-core affinity on Linux (e.g. RUBIK Pi 3)."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        # On heterogeneous ARM SoCs (QCS6490: cores 0-3 A55, cores 4-7 A78), prefer the upper half.
+        ncpu = os.cpu_count() or 0
+        if ncpu >= 6 and hasattr(os, "sched_setaffinity"):
+            os.sched_setaffinity(0, set(range(ncpu // 2, ncpu)))
+    except OSError:
+        pass
+    try:
+        if hasattr(os, "sched_setscheduler") and hasattr(os, "SCHED_FIFO"):
+            os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(20))
+            return
+    except OSError:
+        pass
+    try:
+        os.nice(-10)
+    except OSError:
+        pass
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--list-devices", action="store_true")
@@ -62,6 +85,8 @@ def main() -> int:
         for d in list_devices():
             print(f"{d['index']:3d}  out {d['out']:2d}  in {d['in']:2d}  {d['rate']:.0f} Hz  {d['name']} ({d['hostapi']})")
         return 0
+
+    _tune_linux_realtime()
 
     from dsp.control import ControlServer
     from dsp.player import Player

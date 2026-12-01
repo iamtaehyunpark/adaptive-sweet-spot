@@ -40,6 +40,7 @@ def _interrupt(*_):
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--camera", type=int, help="camera index (default: config)")
+    ap.add_argument("--host", default=None, help="bind address (default: 0.0.0.0 on headless Linux, else 127.0.0.1)")
     ap.add_argument("--port", type=int, default=8765, help="local web port")
     ap.add_argument("--no-camera", action="store_true", help="no tracking, only the room / speakers")
     ap.add_argument("--no-stream", action="store_true", help="don't publish on the UDP bridge")
@@ -47,6 +48,11 @@ def main() -> int:
     ap.add_argument("--no-dsp", action="store_true", help="don't start the DSP process")
     ap.add_argument("--audio-device", help="DSP output device (index or name substring)")
     args = ap.parse_args()
+
+    headless_linux = (sys.platform.startswith("linux") and not os.environ.get("DISPLAY")
+                      and not os.environ.get("WAYLAND_DISPLAY"))
+    host = args.host or ("0.0.0.0" if headless_linux else "127.0.0.1")
+    open_browser = not args.no_browser and not headless_linux
 
     signal.signal(signal.SIGTERM, _interrupt)  # `kill` shuts down like Ctrl-C (stops the DSP too)
     cfg = load_config()
@@ -70,7 +76,7 @@ def main() -> int:
         tracker = LiveTracker(cfg, args.camera, publish=not args.no_stream)
         tracker.start()
     try:
-        serve(cfg, tracker, args.port, open_browser=not args.no_browser, dsp=dsp)
+        serve(cfg, tracker, args.port, open_browser=open_browser, dsp=dsp, host=host)
     finally:
         dsp.running = False
         if tracker:

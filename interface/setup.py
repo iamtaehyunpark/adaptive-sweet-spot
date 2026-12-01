@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import math
+import platform
 import subprocess
 import sys
 import time
@@ -54,16 +55,48 @@ def clear_setup() -> list[Path]:
     return removed
 
 
-def run_depth(capture: Path, log: Callable[[str], None] = print) -> Path:
+def run_depth(capture: Path, log: Callable[[str], None] = print, depth_cfg: dict | None = None) -> Path:
     npz = capture / "moge2.npz"
     if npz.exists():
         log(f"depth: reusing {npz}")
         return npz
-    if not MOGE_PYTHON.exists():
-        raise SetupError(f"{MOGE_PYTHON} missing - set up the MoGe-2 env (README, Milestone 3.2b)")
-    log("depth: running MoGe-2 (first run downloads ~1.3 GB)...")
-    result = subprocess.run([str(MOGE_PYTHON), "-W", "ignore", str(ROOT / "tools" / "depth_infer.py"), "moge2",
-                             str(capture)], capture_output=True, text=True)
+
+    if depth_cfg is None:
+        from config import load_config
+
+        depth_cfg = load_config(room=False).get("depth", {})
+    dcfg = depth_cfg or {}
+    model = dcfg.get("model", "auto")
+    onnx_path = ROOT / dcfg.get("onnx_path", "assets/models/moge2_vits.onnx")
+    is_arm_linux = sys.platform.startswith("linux") and platform.machine().lower() in ("aarch64", "arm64")
+
+    if model == "auto":
+        if onnx_path.exists():
+            model = "moge2-onnx"
+        elif is_arm_linux:
+            # RUBIK Pi 3 (8 GB RAM): default to MoGe-2 ViT-S (35M) instead of ViT-L (331M).
+            model = "moge2-vits"
+        else:
+            model = "moge2"
+
+    frames = int(dcfg.get("frames", 3 if is_arm_linux else 5))
+    res_level = int(dcfg.get("resolution_level", 5 if is_arm_linux else 9))
+
+    if model == "moge2-onnx":
+        if not onnx_path.exists():
+            raise SetupError(f"{onnx_path} missing - export with tools/export_models.py moge2")
+        log(f"depth: running MoGe-2 ONNX ({onnx_path.name}, {frames} frames)...")
+        cmd = [sys.executable, "-W", "ignore", str(ROOT / "tools" / "depth_infer.py"), "moge2-onnx",
+               str(capture), "--onnx", str(onnx_path), "--frames", str(frames), "--output", str(npz)]
+    else:
+        if not MOGE_PYTHON.exists():
+            raise SetupError(f"{MOGE_PYTHON} missing - set up the MoGe-2 env (README, Milestone 3.2b)")
+        log(f"depth: running {model} ({frames} frames, level {res_level})...")
+        cmd = [str(MOGE_PYTHON), "-W", "ignore", str(ROOT / "tools" / "depth_infer.py"), model,
+               str(capture), "--frames", str(frames), "--resolution-level", str(res_level),
+               "--output", str(npz)]
+
+    result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         raise SetupError("depth model failed:\n" + (result.stderr or result.stdout)[-2000:])
     return npz
@@ -93,7 +126,12 @@ def detect_face(capture: Path, vcfg: dict, tracking_size: tuple[int, int] | None
     if tracking_size is None or abs(tracking_size[0] / tracking_size[1] - fw / fh) > 0.01:
         tracking_size = (vcfg["width"], round(vcfg["width"] * fh / fw))  # never distort the image
     small = cv2.resize(frame, tracking_size, interpolation=cv2.INTER_AREA)
-    with BlazeFaceDetector(ROOT / vcfg["model_path"], vcfg["min_confidence"]) as det:
+    with BlazeFaceDetector(
+        ROOT / vcfg["model_path"],
+        vcfg["min_confidence"],
+        backend=vcfg.get("backend", "auto"),
+        qnn_backend=vcfg.get("qnn_backend", "htp"),
+    ) as det:
         tracker = FaceTracker(det, vcfg["roi_scale"], tuple(vcfg["search_levels"]))
         face = tracker.update(small, 0.0)
         # Second pass detects in the face crop ("track" mode), like nearly all live frames;

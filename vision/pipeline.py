@@ -13,7 +13,12 @@ from .tracker import FaceTracker, roi_around
 
 class VisionPipeline:
     def __init__(self, vcfg: dict, root: Path, max_fps: float | None = None):
-        self.detector = BlazeFaceDetector(root / vcfg["model_path"], vcfg["min_confidence"])
+        self.detector = BlazeFaceDetector(
+            root / vcfg["model_path"],
+            vcfg["min_confidence"],
+            backend=vcfg.get("backend", "auto"),
+            qnn_backend=vcfg.get("qnn_backend", "htp"),
+        )
         self.tracker = FaceTracker(self.detector, vcfg["roi_scale"], tuple(vcfg["search_levels"]))
         self.rate = None
         if vcfg["adaptive_rate"]:

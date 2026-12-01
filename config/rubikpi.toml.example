@@ -1,0 +1,28 @@
+# Example local override for Thundercomm RUBIK Pi 3 (Ubuntu 24.04, QCS6490).
+# Copy to config/local.toml and adjust device names / model paths as needed.
+
+[audio]
+sample_rate = 48000
+block_size = 128          # 2.67 ms @ 48 kHz (direct ALSA UAC 2.0 6-ch DAC)
+channels = 6
+device = "USB"            # substring matching your 6-channel UAC 2.0 DAC in `python tools/dsp.py --list-devices`
+
+[vision]
+camera_index = 0
+width = 1280
+height = 720
+fps = 30
+# Use .onnx (exported via tools/export_models.py or Qualcomm AI Hub w8a8) for ~0.6 ms HTP NPU tracking,
+# or keep .tflite to run via LiteRT + libQnnTFLiteDelegate.so (HTP) / XNNPACK CPU.
+model_path = "assets/models/blaze_face_full_range.tflite"
+backend = "auto"          # auto | onnx | tflite | mediapipe
+qnn_backend = "htp"       # htp (Hexagon NPU) | gpu | cpu
+
+[depth]
+# On 8 GB RUBIK Pi 3:
+#   - "auto" uses assets/models/moge2_vits.onnx if present (zero PyTorch), else moge2-vits (35M).
+#   - Use "moge2-vitb" (104M) if you want higher accuracy and have swap/free RAM.
+model = "auto"
+onnx_path = "assets/models/moge2_vits.onnx"
+frames = 3
+resolution_level = 5

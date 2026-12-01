@@ -70,7 +70,9 @@ height = 720
 fps = 30
 hfov_deg = 70.0            # only used before calibration (tools/m2_2_spatial_check.py, key k)
 ipd_m = 0.063              # listener interpupillary distance; set your own for best lateral accuracy
-model_path = "assets/models/blaze_face_full_range.tflite"   # or blaze_face_short_range.tflite
+model_path = "assets/models/blaze_face_full_range.tflite"   # .tflite or .onnx (QNN/AI Hub)
+backend = "auto"            # auto | mediapipe | onnx | tflite (auto uses QNN HTP on RUBIK Pi)
+qnn_backend = "htp"         # htp (NPU) | gpu | cpu (when using onnx or tflite QNN)
 min_confidence = 0.5
 roi_scale = 4.0             # tracking crop = roi_scale x face width
 search_levels = [1, 2, 3]   # when no face: full frame, then 2x2, then 3x3 tiles
@@ -79,6 +81,11 @@ tolerance_mm = 30.0         # allowed position error (~0.1 ms L/R arrival error)
 min_fps = 15.0              # detection rate floor when the head is still (also how fast a move is noticed)
 
 # Milestone 2.2 assumes the camera sits on top of the FC speaker, level, facing the listener.
+
+[depth]
+model = "auto"                          # auto | moge2 | moge2-vitb | moge2-vits | moge2-onnx
+onnx_path = "assets/models/moge2_vits.onnx"
+# frames and resolution_level default per platform (3/5 on aarch64 Linux, 5/9 on desktop)
 
 [bridge]
 udp_host = "127.0.0.1"

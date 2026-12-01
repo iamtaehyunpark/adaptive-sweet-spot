@@ -12,6 +12,9 @@ serving MJPEG/RTSP over Wi-Fi) - the portable way to use a phone on any OS.
 
 from __future__ import annotations
 
+import os
+import re
+import struct
 import sys
 import time
 import warnings
@@ -21,6 +24,11 @@ from pathlib import Path
 import numpy as np
 
 NETWORK_OPEN_TIMEOUT_MS = 4000
+_VIDIOC_QUERYCAP = 0x80685600
+_V4L2_CAP_VIDEO_CAPTURE = 0x00000001
+_V4L2_CAP_VIDEO_M2M_MPLANE = 0x00004000
+_V4L2_CAP_VIDEO_M2M = 0x00008000
+_V4L2_CAP_DEVICE_CAPS = 0x80000000
 
 # Modes tried when probing (the driver snaps to what it supports).
 PROBE_MODES = [(640, 480), (1280, 720), (1280, 960), (1600, 1200), (1920, 1080), (1920, 1440),
@@ -45,23 +53,84 @@ class CameraInfo:
 def camera_access_denied() -> str | None:
     """Why the OS won't give us the camera, or None if it might.
 
-    Only macOS checks this: there the app that launched us (Terminal, a launcher, ...)
-    must hold the Camera privacy permission, and touching the camera without it can
-    abort the whole process. Reading the status never prompts or crashes.
+    On macOS, the launching app must hold Camera privacy permission.
+    On Linux, the user must have rw access to ``/dev/video*`` (``video`` group).
     """
-    if sys.platform != "darwin":
-        return None
-    try:
-        from AVFoundation import AVCaptureDevice, AVMediaTypeVideo
+    if sys.platform == "darwin":
+        try:
+            from AVFoundation import AVCaptureDevice, AVMediaTypeVideo
 
-        status = AVCaptureDevice.authorizationStatusForMediaType_(AVMediaTypeVideo)
-    except Exception:
+            status = AVCaptureDevice.authorizationStatusForMediaType_(AVMediaTypeVideo)
+        except Exception:
+            return None
+        if status == 3:  # authorized
+            return None
+        what = {0: "not yet granted", 1: "restricted", 2: "denied"}.get(status, f"status {status}")
+        return (f"camera access {what} for the app that launched this program - allow it in "
+                "System Settings > Privacy & Security > Camera (or run from a Terminal that has it)")
+    if sys.platform.startswith("linux"):
+        nodes = sorted(Path("/dev").glob("video[0-9]*"))
+        if nodes and not any(os.access(p, os.R_OK | os.W_OK) for p in nodes):
+            return ("no read/write access to /dev/video* - add your user to the video group: "
+                    "sudo usermod -aG video $USER && newgrp video")
+    return None
+
+
+def _v4l2_is_capture_node(dev_path: Path) -> bool:
+    """True if a Linux /dev/videoN node supports VIDEO_CAPTURE (excludes metadata & M2M codecs)."""
+    try:
+        import fcntl
+
+        buf = bytearray(104)  # struct v4l2_capability
+        with dev_path.open("rb", buffering=0) as f:
+            fcntl.ioctl(f.fileno(), _VIDIOC_QUERYCAP, buf, True)
+        caps, dev_caps = struct.unpack_from("<II", buf, 84)
+        active = dev_caps if (caps & _V4L2_CAP_DEVICE_CAPS) else caps
+        if active & (_V4L2_CAP_VIDEO_M2M | _V4L2_CAP_VIDEO_M2M_MPLANE):
+            return False
+        return bool(active & _V4L2_CAP_VIDEO_CAPTURE)
+    except OSError:
+        # Fallback if ioctl fails: check sysfs index == 0 (UVC metadata nodes are index 1).
+        idx_file = Path(f"/sys/class/video4linux/{dev_path.name}/index")
+        if idx_file.exists():
+            return idx_file.read_text().strip() == "0"
+        return True
+
+
+def linux_devices() -> list[dict] | None:
+    """Linux V4L2 video capture devices (skipping metadata and hardware codec M2M nodes)."""
+    if not sys.platform.startswith("linux"):
         return None
-    if status == 3:  # authorized
-        return None
-    what = {0: "not yet granted", 1: "restricted", 2: "denied"}.get(status, f"status {status}")
-    return (f"camera access {what} for the app that launched this program - allow it in "
-            "System Settings > Privacy & Security > Camera (or run from a Terminal that has it)")
+    sysfs_root = Path("/sys/class/video4linux")
+    if not sysfs_root.is_dir():
+        return []
+    by_id: dict[str, str] = {}
+    by_id_dir = Path("/dev/v4l/by-id")
+    if by_id_dir.is_dir():
+        for link in sorted(by_id_dir.iterdir()):
+            try:
+                by_id[link.resolve().name] = link.name
+            except OSError:
+                continue
+    devices = []
+    entries = []
+    for p in sysfs_root.iterdir():
+        m = re.fullmatch(r"video(\d+)", p.name)
+        if m:
+            entries.append((int(m.group(1)), p))
+    for idx, p in sorted(entries):
+        dev = Path(f"/dev/video{idx}")
+        if not dev.exists() or not _v4l2_is_capture_node(dev):
+            continue
+        name_file = p / "name"
+        name = name_file.read_text().strip() if name_file.exists() else f"camera {idx}"
+        devices.append({
+            "index": idx,
+            "name": name,
+            "id": by_id.get(f"video{idx}", f"video{idx}"),
+            "type": "V4L2CaptureDevice",
+        })
+    return devices
 
 
 def mac_devices() -> list[dict] | None:
@@ -84,6 +153,15 @@ def mac_devices() -> list[dict] | None:
              "type": str(d.deviceType())} for d in devices]
 
 
+def system_devices() -> list[dict] | None:
+    """Platform video capture devices (AVFoundation on macOS, V4L2 on Linux, else None)."""
+    if sys.platform == "darwin":
+        return mac_devices()
+    if sys.platform.startswith("linux"):
+        return linux_devices()
+    return None
+
+
 def _device_name(index: int, mac: list[dict] | None = None) -> str:
     # Linux exposes V4L2 device names in sysfs; macOS via AVFoundation; else the index.
     sysfs = Path(f"/sys/class/video4linux/video{index}/name")
@@ -103,22 +181,27 @@ def resolve_camera_index(saved: dict, devices: list[dict] | None) -> int | str:
     """Camera index to open for the saved choice.
 
     Indices shift when devices come and go (e.g. an iPhone appearing as Continuity
-    Camera takes index 0), so the choice is matched by name. With no saved name,
-    or if that camera is gone, a built-in camera is preferred so a phone is never
-    picked up unasked.
+    Camera takes index 0, or USB webcams re-enumerating on Linux V4L2), so the
+    choice is matched by name. With no saved name, or if that camera is gone, a
+    built-in camera is preferred on macOS, or the first capture node on Linux.
     """
     index = saved.get("index", 0)
     if isinstance(index, str) or not devices:
         return index
+
+    def _dev_idx(pos: int, d: dict) -> int:
+        return int(d["index"]) if "index" in d else pos
+
     name = saved.get("name")
     if name:
         for i, d in enumerate(devices):
             if d["name"] == name:
-                return i
+                return _dev_idx(i, d)
     for i, d in enumerate(devices):
         if is_builtin(d):
-            return i
-    return index if 0 <= index < len(devices) else 0
+            return _dev_idx(i, d)
+    valid = [_dev_idx(i, d) for i, d in enumerate(devices)]
+    return index if index in valid else valid[0]
 
 
 def open_capture(source: int | str):
@@ -129,6 +212,11 @@ def open_capture(source: int | str):
         return cv2.VideoCapture(source, cv2.CAP_FFMPEG,
                                 [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, NETWORK_OPEN_TIMEOUT_MS,
                                  cv2.CAP_PROP_READ_TIMEOUT_MSEC, NETWORK_OPEN_TIMEOUT_MS])
+    if sys.platform.startswith("linux"):
+        cap = cv2.VideoCapture(source, cv2.CAP_V4L2)
+        if cap.isOpened():
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # minimize V4L2 queue latency
+        return cap
     return cv2.VideoCapture(source)
 
 
@@ -152,20 +240,20 @@ def snapshot(source: int | str):
 
 
 def list_cameras(max_index: int = 6, skip: set[int] | None = None, snapshots: bool = False):
-    """Probe camera indices 0..max_index-1 and return the ones that deliver frames.
+    """Probe camera indices and return the ones that deliver frames.
 
+    On Linux, probes only actual V4L2 VIDEO_CAPTURE nodes (skipping metadata/codec nodes).
     With ``snapshots`` returns (CameraInfo, frame) pairs, to show the user what each
-    camera sees (macOS gives no device names through OpenCV). Indices in ``skip``
-    (e.g. the camera already in use) are not opened.
+    camera sees. Indices in ``skip`` (e.g. the camera already in use) are not opened.
     """
-    import cv2
-
     mac = mac_devices()
+    linux = linux_devices()
+    indices = [d["index"] for d in linux] if linux is not None else list(range(max_index))
     found = []
-    for i in range(max_index):
+    for i in indices:
         if skip and i in skip:
             continue
-        cap = cv2.VideoCapture(i)
+        cap = open_capture(i)
         if cap.isOpened():
             ok, frame = cap.read()
             for _ in range(5):  # some cameras deliver black frames right after opening
@@ -188,6 +276,9 @@ class Camera:
         self._cap = open_capture(index)
         if not self._cap.isOpened():
             raise RuntimeError(f"cannot open camera {index}")
+        if sys.platform.startswith("linux") and isinstance(index, int) and (width >= 1280 or fps >= 30):
+            # Linux V4L2 defaults to uncompressed YUYV (caps 1080p at ~5 fps on USB); request MJPG.
+            self._cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
         self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
         self._cap.set(cv2.CAP_PROP_FPS, fps)

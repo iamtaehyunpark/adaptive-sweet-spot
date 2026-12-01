@@ -66,6 +66,81 @@ Use `run_windows.bat` (double-click, Command Prompt, or PowerShell — wraps `ru
 .\run_windows.bat -SetupDepth                    # one-time MoGe-2 setup for Room Setup / 3D scan
 ```
 
+### RUBIK Pi 3 (Ubuntu 24.04, Qualcomm QCS6490)
+
+#### 1. One-time setup on the board
+
+Run the provisioning script (installs ALSA/PortAudio/V4L2 packages, configures `video`/`audio` groups + real-time `rtprio` limits, installs the headless `[audio,rubikpi]` stack, and creates `config/local.toml` from `config/rubikpi.toml.example`):
+
+```bash
+./setup_rubikpi.sh                                             # standard setup
+./setup_rubikpi.sh --ort-qnn-wheel ./onnxruntime_qnn-*.whl     # enable QCS6490 Hexagon HTP NPU
+./setup_rubikpi.sh --install-service                           # optional systemd auto-start on boot
+```
+
+Log out and back in once after setup so `video`/`audio` group permissions and `rtprio` limits take effect.
+
+#### 2. Run on RUBIK Pi 3
+
+On headless Linux (`DISPLAY` unset), `tools/app.py` automatically binds `0.0.0.0:8765` and skips opening a local browser. Open the printed `LAN: http://<rubikpi-ip>:8765/` URL from your laptop or phone.
+
+**Foreground (SSH session):**
+
+```bash
+.venv/bin/python tools/app.py --host 0.0.0.0 --port 8765 --no-browser
+# Optional: pick specific USB webcam / 6-ch UAC 2.0 DAC
+.venv/bin/python tools/app.py --camera 0 --audio-device "USB"
+```
+
+**Background (stays running after SSH disconnects):**
+
+```bash
+nohup .venv/bin/python tools/app.py --host 0.0.0.0 --port 8765 --no-browser > ass.log 2>&1 &
+tail -f ass.log                                                # watch logs
+```
+
+**Systemd service (if installed with `--install-service`):**
+
+```bash
+sudo systemctl start adaptive-sweet-spot                       # start
+sudo systemctl status adaptive-sweet-spot                      # check status
+journalctl -u adaptive-sweet-spot -f                           # follow live logs
+```
+
+#### 3. Stop / Kill on RUBIK Pi 3
+
+`tools/app.py` traps `SIGINT` (`Ctrl-C`) and `SIGTERM`, cleanly closing the camera, web server, and child `tools/dsp.py` process.
+
+- **Foreground:** press `Ctrl-C`.
+- **Background (graceful stop):**
+  ```bash
+  pkill -TERM -f "tools/app.py"
+  ```
+- **Force kill everything (app + DSP, if hung or orphaned):**
+  ```bash
+  pkill -KILL -f "tools/(app|dsp)\.py"
+  ```
+- **Systemd service:**
+  ```bash
+  sudo systemctl stop adaptive-sweet-spot                        # stop now
+  sudo systemctl restart adaptive-sweet-spot                     # restart
+  sudo systemctl disable --now adaptive-sweet-spot               # stop and disable boot auto-start
+  ```
+- **Verify nothing is left running (or holding ports 8765 / 9750 / 9751):**
+  ```bash
+  pgrep -af "tools/(app|dsp)\.py" || echo "stopped"
+  ```
+
+#### 4. Optional: export NPU-ready ONNX models (on dev host)
+
+To prepare static-shape ONNX / QCS6490 HTP-quantized models before copying `assets/models/*.onnx` to the board:
+
+```bash
+python tools/export_models.py blazeface --variant full
+.venvs/moge2/bin/python tools/export_models.py moge2 --variant vits --height 392 --width 518
+python tools/export_models.py qai-hub --onnx assets/models/blaze_face_full_range.onnx --quantize w8a8
+```
+
 ## Sweet Spot Live (the integrated app)
 
 ```bash

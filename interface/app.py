@@ -91,9 +91,9 @@ class LiveTracker(threading.Thread):
             settings["index"] = camera_index
             settings.pop("name", None)
         else:
-            from vision.camera import mac_devices, resolve_camera_index
+            from vision.camera import resolve_camera_index, system_devices
 
-            settings["index"] = resolve_camera_index(settings, mac_devices())
+            settings["index"] = resolve_camera_index(settings, system_devices())
         self.cam_settings = settings
         self.cam = None
         self.actual_size = (settings["width"], settings["height"])
@@ -508,8 +508,19 @@ class DspLink(threading.Thread):
         return reply
 
 
+def _lan_ip() -> str | None:
+    import socket
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except OSError:
+        return None
+
+
 def serve(cfg: dict, tracker: LiveTracker | None, port: int = 8765, open_browser: bool = True,
-          dsp: DspLink | None = None) -> None:
+          dsp: DspLink | None = None, host: str = "127.0.0.1") -> None:
     """Serve the app until Ctrl-C."""
     lock = threading.Lock()
 
@@ -702,11 +713,17 @@ def serve(cfg: dict, tracker: LiveTracker | None, port: int = 8765, open_browser
             except (ValueError, KeyError, TypeError) as e:
                 self._send(json.dumps({"ok": False, "error": str(e)}).encode(), "application/json", 400)
 
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server = ThreadingHTTPServer((host, port), Handler)
     server.daemon_threads = True
-    url = f"http://127.0.0.1:{server.server_address[1]}/"
-    print(f"app: {url}  (Ctrl-C to quit)")
-    print(f"@homemade:port {server.server_address[1]}", flush=True)  # tells the Homemade launcher where to look
+    actual_port = server.server_address[1]
+    url = f"http://127.0.0.1:{actual_port}/"
+    if host == "0.0.0.0":
+        ip = _lan_ip()
+        lan = f"  |  LAN: http://{ip}:{actual_port}/" if ip else ""
+        print(f"app: {url}{lan}  (Ctrl-C to quit)")
+    else:
+        print(f"app: {url}  (Ctrl-C to quit)")
+    print(f"@homemade:port {actual_port}", flush=True)  # tells the Homemade launcher where to look
     if open_browser:
         webbrowser.open(url)
     try:

@@ -13,6 +13,9 @@ dependencies = ["numpy>=1.26"]
 audio = ["sounddevice>=0.4", "soundfile>=0.12", "scipy>=1.11"]
 vision = ["mediapipe>=0.10", "opencv-python>=4.8",
           "pyobjc-framework-AVFoundation; sys_platform == 'darwin'"]  # camera names on macOS
+# RUBIK Pi 3 / Ubuntu 24.04 aarch64: headless OpenCV + ONNX Runtime (swap in onnxruntime_qnn wheel for HTP NPU)
+rubikpi = ["opencv-python-headless>=4.8", "onnxruntime>=1.18",
+           "ai-edge-litert>=1.0; sys_platform == 'linux'"]
 dev = ["pytest>=8"]
 
 [dependency-groups]

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 import threading
 import time
 from pathlib import Path
@@ -59,6 +60,22 @@ def list_devices(refresh: bool = False) -> list[dict]:
     return out
 
 
+def _hostapi_rank(device: dict) -> int:
+    """Lower is preferred when matching device names across host APIs."""
+    api = device["hostapi"].upper()
+    name = device["name"].lower()
+    if sys.platform == "win32":
+        return 0 if "WASAPI" in api else 1
+    if sys.platform.startswith("linux"):
+        if "ALSA" in api:
+            # Prefer direct ALSA hardware/USB devices over PulseAudio/PipeWire virtual wrappers.
+            return 2 if name in ("default", "sysdefault", "pulse", "pipewire") else 0
+        if "JACK" in api:
+            return 1
+        return 3
+    return 0
+
+
 def find_device(name: str | int | None, kind: str) -> int | None:
     """Device index by index, 'name (hostapi)', or name substring; None = system default."""
     if name is None or name == "":
@@ -67,8 +84,7 @@ def find_device(name: str | int | None, kind: str) -> int | None:
         return int(name)
     key = "out" if kind == "output" else "in"
     devices = [d for d in list_devices() if d[key] > 0]
-    # On Windows, prefer WASAPI (low latency, full 5.1 channel count) over MME/DirectSound.
-    ordered = sorted(devices, key=lambda d: 0 if "WASAPI" in d["hostapi"].upper() else 1)
+    ordered = sorted(devices, key=lambda d: (_hostapi_rank(d), -d[key]))
     for d in ordered:  # exact "name (hostapi)" match first
         if f"{d['name']} ({d['hostapi']})" == name:
             return d["index"]
