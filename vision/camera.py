@@ -23,6 +23,11 @@ from pathlib import Path
 
 import numpy as np
 
+if sys.platform == "win32":
+    # Prevent OpenCV's Windows MSMF backend from enabling hardware transforms that cause
+    # slow camera opens and stride assertion failures ("_step >= minstep") on some drivers.
+    os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
+
 NETWORK_OPEN_TIMEOUT_MS = 4000
 _VIDIOC_QUERYCAP = 0x80685600
 _V4L2_CAP_VIDEO_CAPTURE = 0x00000001
@@ -204,6 +209,19 @@ def resolve_camera_index(saved: dict, devices: list[dict] | None) -> int | str:
     return index if index in valid else valid[0]
 
 
+def _safe_read(cap) -> tuple[bool, np.ndarray | None]:
+    """Read a frame from an OpenCV VideoCapture without letting driver errors crash the caller."""
+    import cv2
+
+    try:
+        ok, frame = cap.read()
+    except cv2.error:
+        return False, None
+    if not ok or frame is None or frame.size == 0:
+        return False, None
+    return True, frame
+
+
 def open_capture(source: int | str):
     """cv2.VideoCapture for a device index or a network URL (with an open timeout)."""
     import cv2
@@ -217,6 +235,13 @@ def open_capture(source: int | str):
         if cap.isOpened():
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # minimize V4L2 queue latency
         return cap
+    if sys.platform == "win32":
+        # DirectShow avoids Windows MSMF stride/format bugs ("_step >= minstep") when switching modes.
+        cap = cv2.VideoCapture(source, cv2.CAP_DSHOW)
+        if cap.isOpened():
+            return cap
+        cap.release()
+        return cv2.VideoCapture(source, cv2.CAP_MSMF)
     return cv2.VideoCapture(source)
 
 
@@ -226,11 +251,11 @@ def snapshot(source: int | str):
     try:
         if not cap.isOpened():
             return None
-        ok, frame = cap.read()
+        ok, frame = _safe_read(cap)
         for _ in range(5):  # some cameras deliver black frames right after opening
             if ok and frame.mean() > 8:
                 break
-            ok, frame = cap.read()
+            ok, frame = _safe_read(cap)
         if not ok:
             return None
         name = source if isinstance(source, str) else _device_name(source)
@@ -255,11 +280,11 @@ def list_cameras(max_index: int = 6, skip: set[int] | None = None, snapshots: bo
             continue
         cap = open_capture(i)
         if cap.isOpened():
-            ok, frame = cap.read()
+            ok, frame = _safe_read(cap)
             for _ in range(5):  # some cameras deliver black frames right after opening
                 if ok and frame.mean() > 8:
                     break
-                ok, frame = cap.read()
+                ok, frame = _safe_read(cap)
             if ok:
                 info = CameraInfo(i, _device_name(i, mac), frame.shape[1], frame.shape[0])
                 found.append((info, frame) if snapshots else info)
@@ -285,13 +310,13 @@ class Camera:
         for name, value in (controls or {}).items():
             self.set_control(name, value)
 
-        self.width = int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        self.height = int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        self.width = int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or width
+        self.height = int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or height
         self.reported_fps = float(self._cap.get(cv2.CAP_PROP_FPS))
 
     def read(self) -> tuple[float, np.ndarray] | None:
         """Returns (timestamp, frame) or None if the read failed."""
-        ok, frame = self._cap.read()
+        ok, frame = _safe_read(self._cap)
         if not ok:
             return None
         return time.perf_counter(), frame
@@ -338,9 +363,11 @@ class Camera:
             self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
             frame = None
             for _ in range(3):
-                ok, f = self._cap.read()
+                ok, f = _safe_read(self._cap)
                 if ok:
                     frame = f
+                else:
+                    frame = None
             if frame is not None:
                 modes.add((frame.shape[1], frame.shape[0]))
         return sorted(modes, key=lambda m: m[0] * m[1], reverse=True)

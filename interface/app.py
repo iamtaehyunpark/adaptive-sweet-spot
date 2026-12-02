@@ -172,6 +172,7 @@ class LiveTracker(threading.Thread):
         if used:
             cur = self.actual_size
             matches = (used["index"] == self.cam_settings["index"]
+                       and cur[1] > 0
                        and abs(used["aspect"] - cur[0] / cur[1]) < 0.01
                        and used.get("controls", {}).get("zoom") == self.cam_settings["controls"].get("zoom"))
         return {"settings": self.cam_settings, "actual": list(self.actual_size), "capabilities": self.capabilities,
@@ -260,34 +261,15 @@ class LiveTracker(threading.Thread):
         small = cv2.resize(frame, (320, int(frame.shape[0] * 320 / frame.shape[1])))
         return base64.b64encode(cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()).decode()
 
-    def _run_command(self, action: str, kw: dict, frame) -> None:
-        from vision.camera import list_cameras, widest_mode
+    def _apply_widest(self) -> None:
+        """Probe capabilities (if needed) and switch to minimum zoom + widest full-sensor mode."""
+        from vision.camera import widest_mode
 
-        self.camera_message = ""
-        if action == "open":
-            if isinstance(kw.get("index"), str):  # network camera: remember the URL for the picker
-                urls = self.cam_settings.get("network", [])
-                if kw["index"] not in urls:
-                    self.cam_settings["network"] = urls + [kw["index"]]
-            settings = {**self.cam_settings, **{k: v for k, v in kw.items() if v is not None}}
-            settings["controls"] = {**self.cam_settings.get("controls", {}), **kw.get("controls", {})} \
-                if settings.get("index") == self.cam_settings["index"] else kw.get("controls", {})
-            self.camera_busy = "switching camera"
-            if self._switch(settings):
-                self.camera_message = (f"camera {self.cam_settings['index']}: {self.actual_size[0]}x{self.actual_size[1]}"
-                                       + ("" if list(self.actual_size) == [settings["width"], settings["height"]]
-                                          else f" (asked for {settings['width']}x{settings['height']})"))
-        elif action == "probe":
-            self.camera_busy = "probing modes and controls"
-            controls = self.cam.probe_controls()
-            modes = self.cam.probe_modes()
-            self._switch(self.cam_settings)  # probing changed the mode
-            self.capabilities = {"modes": [list(m) for m in modes], "controls": controls}
-            self.camera_message = (f"{len(modes)} modes; adjustable: {', '.join(controls) or 'none'}"
-                                   + ("" if controls else " (phone cameras: choose the lens in the phone app)"))
-        elif action == "widest":
-            self.camera_busy = "finding the widest view"
+        self.camera_busy = "finding the widest view"
+        probed = False
+        try:
             if self.capabilities is None:
+                probed = True
                 controls = self.cam.probe_controls()
                 modes = self.cam.probe_modes()
                 self.capabilities = {"modes": [list(m) for m in modes], "controls": controls}
@@ -305,6 +287,45 @@ class LiveTracker(threading.Thread):
             self.camera_message = ("widest view: " + ", ".join(changes) if changes else
                                    "this camera exposes no zoom or extra modes - on a phone, pick the "
                                    "ultra-wide lens in its camera app")
+        except Exception:
+            if probed:
+                self._switch(self.cam_settings)  # probing changed the mode; reopen cleanly
+            raise
+
+    def _run_command(self, action: str, kw: dict, frame) -> None:
+        from vision.camera import list_cameras
+
+        self.camera_message = ""
+        if action == "open":
+            if isinstance(kw.get("index"), str):  # network camera: remember the URL for the picker
+                urls = self.cam_settings.get("network", [])
+                if kw["index"] not in urls:
+                    self.cam_settings["network"] = urls + [kw["index"]]
+            selecting_camera = "index" in kw and "width" not in kw and "height" not in kw
+            settings = {**self.cam_settings, **{k: v for k, v in kw.items() if v is not None}}
+            settings["controls"] = {**self.cam_settings.get("controls", {}), **kw.get("controls", {})} \
+                if settings.get("index") == self.cam_settings["index"] else kw.get("controls", {})
+            self.camera_busy = "switching camera"
+            if self._switch(settings):
+                if selecting_camera:
+                    self._apply_widest()
+                else:
+                    self.camera_message = (
+                        f"camera {self.cam_settings['index']}: {self.actual_size[0]}x{self.actual_size[1]}"
+                        + ("" if list(self.actual_size) == [settings["width"], settings["height"]]
+                           else f" (asked for {settings['width']}x{settings['height']})"))
+        elif action == "probe":
+            self.camera_busy = "probing modes and controls"
+            try:
+                controls = self.cam.probe_controls()
+                modes = self.cam.probe_modes()
+            finally:
+                self._switch(self.cam_settings)  # probing changed the mode
+            self.capabilities = {"modes": [list(m) for m in modes], "controls": controls}
+            self.camera_message = (f"{len(modes)} modes; adjustable: {', '.join(controls) or 'none'}"
+                                   + ("" if controls else " (phone cameras: choose the lens in the phone app)"))
+        elif action == "widest":
+            self._apply_widest()
         elif action == "control":
             name, value = kw["name"], float(kw["value"])
             actual = self.cam.set_control(name, value)
@@ -361,6 +382,12 @@ class LiveTracker(threading.Thread):
 
         self.cam = self._open(self.cam_settings)
         self.actual_size = (self.cam.width, self.cam.height)
+        try:
+            self._apply_widest()
+        except Exception as e:
+            self.camera_message = f"widest failed: {e}"
+        finally:
+            self.camera_busy = ""
         print(f"camera {self.cam_settings['index']}: {self.cam.width}x{self.cam.height}")
         frame = None
         frame_times, det_times = deque(maxlen=60), deque(maxlen=30)
@@ -433,6 +460,8 @@ class LiveTracker(threading.Thread):
 
             # ---- tracking
             h, w = frame.shape[:2]
+            if self.actual_size != (w, h):
+                self.actual_size = (w, h)
             mapper = self._mapper_for(w, h)
             face, processed = self.pipe.process(frame, ts)
             if processed and face is not None and countdown_until is not None and kind == "calibration" \
