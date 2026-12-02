@@ -254,30 +254,60 @@ class _MediaPipeBackend:
         self._detector.close()
 
 
-class _OnnxBackend:
-    """ONNX Runtime backend with Qualcomm QNN HTP (NPU) execution provider when available."""
+def create_onnx_session(model_path: Path, qnn_backend: str = "htp"):
+    """Create an ONNX Runtime InferenceSession with QNN EP (1.x built-in or 2.x plugin) when available."""
+    import onnxruntime as ort
 
-    def __init__(self, model_path: Path, min_confidence: float, min_suppression: float,
-                 qnn_backend: str = "htp"):
-        import onnxruntime as ort
+    sess_opts = ort.SessionOptions()
+    sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
-        self.min_confidence = min_confidence
-        self.min_suppression = min_suppression
+    if qnn_backend != "cpu":
+        qnn_opts: dict[str, str] = {}
+        if qnn_backend == "htp":
+            qnn_opts["htp_performance_mode"] = "burst"
+        lib_name = {"htp": "libQnnHtp.so", "gpu": "libQnnGpu.so"}.get(qnn_backend, "libQnnHtp.so")
+        try:
+            import onnxruntime_qnn
 
-        avail = ort.get_available_providers()
-        providers: list = []
-        if qnn_backend != "cpu" and "QNNExecutionProvider" in avail:
-            qnn_opts: dict[str, str] = {"htp_performance_mode": "burst"}
-            lib_name = {"htp": "libQnnHtp.so", "gpu": "libQnnGpu.so"}.get(qnn_backend, "libQnnHtp.so")
+            if onnxruntime_qnn.get_ep_name() not in ort.get_available_providers():
+                ort.register_execution_provider_library(
+                    onnxruntime_qnn.get_ep_name(), onnxruntime_qnn.get_library_path()
+                )
+            qnn_devs = [d for d in ort.get_ep_devices() if d.ep_name == onnxruntime_qnn.get_ep_name()]
+            if qnn_devs:
+                bundled = {
+                    "htp": onnxruntime_qnn.get_qnn_htp_path(),
+                    "gpu": onnxruntime_qnn.get_qnn_gpu_path(),
+                }.get(qnn_backend)
+                if bundled:
+                    qnn_opts["backend_path"] = bundled
+                sess_opts.add_provider_for_devices(qnn_devs, qnn_opts)
+                return ort.InferenceSession(str(model_path), sess_options=sess_opts)
+        except ImportError:
+            pass
+
+        if "QNNExecutionProvider" in ort.get_available_providers():
             lib_path = _find_qnn_lib(lib_name)
             if lib_path:
                 qnn_opts["backend_path"] = lib_path
-            providers.append(("QNNExecutionProvider", qnn_opts))
-        providers.append("CPUExecutionProvider")
+            return ort.InferenceSession(
+                str(model_path),
+                sess_options=sess_opts,
+                providers=[("QNNExecutionProvider", qnn_opts), "CPUExecutionProvider"],
+            )
 
-        sess_opts = ort.SessionOptions()
-        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        self._session = ort.InferenceSession(str(model_path), sess_options=sess_opts, providers=providers)
+    return ort.InferenceSession(str(model_path), sess_options=sess_opts, providers=["CPUExecutionProvider"])
+
+
+class _OnnxBackend:
+    """ONNX Runtime backend with Qualcomm QNN HTP/GPU execution provider when available."""
+
+    def __init__(self, model_path: Path, min_confidence: float, min_suppression: float,
+                 qnn_backend: str = "htp"):
+        self.min_confidence = min_confidence
+        self.min_suppression = min_suppression
+
+        self._session = create_onnx_session(model_path, qnn_backend=qnn_backend)
         active = self._session.get_providers()[0]
         self.name = f"onnx:{active}"
 
@@ -335,8 +365,13 @@ class _TFLiteBackend:
         if qnn_backend != "cpu" and load_delegate is not None:
             delegate_lib = _find_qnn_lib("libQnnTFLiteDelegate.so")
             if delegate_lib:
+                opts = {"backend_type": qnn_backend}
+                if qnn_backend == "gpu":
+                    # QNN GPU defaults to FP16 (corrupts BlazeFace logits); keep FP32 + high perf.
+                    opts["gpu_precision"] = "0"
+                    opts["gpu_performance_mode"] = "1"
                 try:
-                    delegates.append(load_delegate(delegate_lib, options={"backend_type": qnn_backend}))
+                    delegates.append(load_delegate(delegate_lib, options=opts))
                     used_qnn = True
                 except Exception:
                     delegates = []

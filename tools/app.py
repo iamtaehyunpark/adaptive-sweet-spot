@@ -37,6 +37,22 @@ def _interrupt(*_):
     raise KeyboardInterrupt
 
 
+def _tune_linux_performance() -> None:
+    """Prefer performance cores (A78 on QCS6490) for vision/web without preempting DSP audio."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        ncpu = os.cpu_count() or 0
+        if ncpu >= 6 and hasattr(os, "sched_setaffinity"):
+            os.sched_setaffinity(0, set(range(ncpu // 2, ncpu)))
+    except OSError:
+        pass
+    try:
+        os.nice(-5)
+    except OSError:
+        pass
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--camera", type=int, help="camera index (default: config)")
@@ -55,6 +71,7 @@ def main() -> int:
     open_browser = not args.no_browser and not headless_linux
 
     signal.signal(signal.SIGTERM, _interrupt)  # `kill` shuts down like Ctrl-C (stops the DSP too)
+    _tune_linux_performance()
     cfg = load_config()
     dsp_proc = None
     if not args.no_dsp:

@@ -76,6 +76,49 @@ def rate(times) -> float:
     return (len(times) - 1) / (times[-1] - times[0]) if len(times) > 1 and times[-1] > times[0] else 0.0
 
 
+class _FrameReader:
+    """Continuously drains camera frames so capture never stalls behind inference."""
+
+    def __init__(self, cam, frame_times: deque):
+        self.cam = cam
+        self.frame_times = frame_times
+        self._cond = threading.Condition()
+        self._seq = 0
+        self._latest: tuple[int, float, object] | None = None
+        self._stop = False
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="CameraReader")
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop:
+            item = self.cam.read()
+            if item is None:
+                time.sleep(0.05)
+                continue
+            ts, frame = item
+            with self._cond:
+                self.frame_times.append(ts)
+                self._seq += 1
+                self._latest = (self._seq, ts, frame)
+                self._cond.notify_all()
+
+    def read_next(self, after_seq: int, timeout: float = 0.5):
+        deadline = time.perf_counter() + timeout
+        with self._cond:
+            while not self._stop and self._seq == after_seq:
+                left = deadline - time.perf_counter()
+                if left <= 0:
+                    return None
+                self._cond.wait(left)
+            return None if self._stop else self._latest
+
+    def stop(self) -> None:
+        self._stop = True
+        with self._cond:
+            self._cond.notify_all()
+        self._thread.join(timeout=2.0)
+
+
 class LiveTracker(threading.Thread):
     def __init__(self, cfg: dict, camera_index: int | None = None, publish: bool = True):
         super().__init__(daemon=True, name="LiveTracker")
@@ -391,6 +434,8 @@ class LiveTracker(threading.Thread):
         print(f"camera {self.cam_settings['index']}: {self.cam.width}x{self.cam.height}")
         frame = None
         frame_times, det_times = deque(maxlen=60), deque(maxlen=30)
+        reader = _FrameReader(self.cam, frame_times)
+        last_seq = 0
         last_preview = 0.0
         countdown_until = capture_from = capture_until = None
         capture_dir = None
@@ -398,105 +443,115 @@ class LiveTracker(threading.Thread):
         saved = 0
         calib_faces: list = []
 
-        while self.running:
-            busy = countdown_until is not None or capture_until is not None
-            if self._commands and frame is not None and not busy:
-                action, kw = self._commands.popleft()
-                try:
-                    self._run_command(action, kw, frame)
-                except Exception as e:  # keep tracking whatever the driver does
-                    self.camera_busy, self.camera_message = "", f"{action} failed: {e}"
-                continue
-            item = self.cam.read()
-            if item is None:
-                time.sleep(0.05)
-                continue
-            ts, frame = item
-            frame_times.append(ts)
-
-            # ---- setup capture state machine (tracking continues outside the capture window)
-            if self._setup_requested:
-                self._setup_requested = False
-                kind = self._setup_kind
-                countdown_until = ts + (ROOM_SCAN_COUNTDOWN_S if kind == "room" else SETUP_COUNTDOWN_S)
-                calib_faces = []
-            if countdown_until is not None:
-                left = countdown_until - ts
-                if left > 0:
-                    self._set_setup(message=self._countdown_message(kind, left), remaining=left)
-                else:
-                    countdown_until = None
-                    modes = [tuple(m) for m in self.capabilities["modes"]] if self.capabilities else None
-                    size = setup_mode(modes, self.actual_size)
-                    self.cam.close()
-                    self.cam = self._open({**self.cam_settings, "width": size[0], "height": size[1], "fps": 30})
-                    prefix = "roomscan-" if kind == "room" else "setup-"
-                    capture_dir = room_setup.CAPTURES / (prefix + time.strftime("%Y%m%d-%H%M%S"))
-                    (capture_dir / "frames").mkdir(parents=True, exist_ok=True)
-                    capture_from = time.perf_counter() + SETUP_WARMUP_S
-                    capture_until = capture_from + SETUP_CAPTURE_S
-                    saved = 0
-                    self._set_setup(stage="capturing", remaining=0,
-                                    message="Capturing the empty room - stay out of view" if kind == "room"
-                                    else "Hold still - capturing")
+        try:
+            while self.running:
+                busy = countdown_until is not None or capture_until is not None
+                if self._commands and frame is not None and not busy:
+                    action, kw = self._commands.popleft()
+                    reader.stop()
+                    try:
+                        self._run_command(action, kw, frame)
+                    except Exception as e:  # keep tracking whatever the driver does
+                        self.camera_busy, self.camera_message = "", f"{action} failed: {e}"
+                    finally:
+                        reader = _FrameReader(self.cam, frame_times)
+                        last_seq = 0
                     continue
-            if capture_until is not None:
-                if ts >= capture_from:
-                    cv2.imwrite(str(capture_dir / "frames" / f"{saved:03d}.png"), frame)
-                    saved += 1
-                if ts >= capture_until:
-                    capture_from = capture_until = None
-                    shot = (frame.shape[1], frame.shape[0])
-                    self.cam.close()
-                    self.cam = self._open(self.cam_settings)
-                    self.mapper = None
-                    self.pipe.reset()
-                    self._log(f"captured {saved} frames at {shot[0]}x{shot[1]} -> {capture_dir}")
-                    threading.Thread(target=self._run_build, args=(capture_dir, calib_faces, kind), daemon=True).start()
+                item = reader.read_next(last_seq, timeout=0.5)
+                if item is None:
+                    continue
+                last_seq, ts, frame = item
+
+                # ---- setup capture state machine (tracking continues outside the capture window)
+                if self._setup_requested:
+                    self._setup_requested = False
+                    kind = self._setup_kind
+                    countdown_until = ts + (ROOM_SCAN_COUNTDOWN_S if kind == "room" else SETUP_COUNTDOWN_S)
+                    calib_faces = []
+                if countdown_until is not None:
+                    left = countdown_until - ts
+                    if left > 0:
+                        self._set_setup(message=self._countdown_message(kind, left), remaining=left)
+                    else:
+                        countdown_until = None
+                        modes = [tuple(m) for m in self.capabilities["modes"]] if self.capabilities else None
+                        size = setup_mode(modes, self.actual_size)
+                        reader.stop()
+                        self.cam.close()
+                        self.cam = self._open({**self.cam_settings, "width": size[0], "height": size[1], "fps": 30})
+                        reader = _FrameReader(self.cam, frame_times)
+                        last_seq = 0
+                        prefix = "roomscan-" if kind == "room" else "setup-"
+                        capture_dir = room_setup.CAPTURES / (prefix + time.strftime("%Y%m%d-%H%M%S"))
+                        (capture_dir / "frames").mkdir(parents=True, exist_ok=True)
+                        capture_from = time.perf_counter() + SETUP_WARMUP_S
+                        capture_until = capture_from + SETUP_CAPTURE_S
+                        saved = 0
+                        self._set_setup(stage="capturing", remaining=0,
+                                        message="Capturing the empty room - stay out of view" if kind == "room"
+                                        else "Hold still - capturing")
+                        continue
+                if capture_until is not None:
+                    if ts >= capture_from:
+                        cv2.imwrite(str(capture_dir / "frames" / f"{saved:03d}.png"), frame)
+                        saved += 1
+                    if ts >= capture_until:
+                        capture_from = capture_until = None
+                        shot = (frame.shape[1], frame.shape[0])
+                        reader.stop()
+                        self.cam.close()
+                        self.cam = self._open(self.cam_settings)
+                        reader = _FrameReader(self.cam, frame_times)
+                        last_seq = 0
+                        self.mapper = None
+                        self.pipe.reset()
+                        self._log(f"captured {saved} frames at {shot[0]}x{shot[1]} -> {capture_dir}")
+                        threading.Thread(target=self._run_build, args=(capture_dir, calib_faces, kind), daemon=True).start()
+                    if time.perf_counter() - last_preview > 1 / PREVIEW_FPS:
+                        last_preview = time.perf_counter()
+                        self._publish_preview(frame, None)
+                    continue
+
+                # ---- tracking
+                h, w = frame.shape[:2]
+                if self.actual_size != (w, h):
+                    self.actual_size = (w, h)
+                mapper = self._mapper_for(w, h)
+                face, processed = self.pipe.process(frame, ts)
+                if processed and face is not None and countdown_until is not None and kind == "calibration" \
+                        and countdown_until - ts < SETUP_CALIB_S and self.pipe.tracker.mode == "track":
+                    calib_faces.append(face)
+                if processed:
+                    det_times.append(ts)
+                    offset = mapper.map(face) if face is not None else None
+                    if offset is not None:
+                        self._last = offset
+                    last = self._last
+                    wall_t = time.time() - (time.perf_counter() - ts)
+                    if self.publisher is not None and last is not None:
+                        self.publisher.send(wall_t, offset is not None, last.x, last.y, last.z,
+                                            -last.yaw_deg, last.score)
+                    state = {"tracking": offset is not None, "latency_ms": (time.perf_counter() - ts) * 1000.0,
+                             "infer_ms": self.pipe.tracker.infer_ms, "mode": self.pipe.tracker.mode}
+                    if last is not None:
+                        # image yaw: + = nose toward image right = listener turned to their left
+                        state.update(x=last.x, y=last.y, z=last.z, yaw_deg=-last.yaw_deg, distance=last.distance,
+                                     score=last.score)
+                    with self.lock:
+                        self._state.update(state)
+                with self.lock:
+                    self._state.update(camera_fps=rate(frame_times), detect_fps=rate(det_times),
+                                       calibrated=mapper.cal.hfov_deg is not None,
+                                       target_fps=self.pipe.rate.target_fps if self.pipe.rate else None)
                 if time.perf_counter() - last_preview > 1 / PREVIEW_FPS:
                     last_preview = time.perf_counter()
-                    self._publish_preview(frame, None)
-                continue
-
-            # ---- tracking
-            h, w = frame.shape[:2]
-            if self.actual_size != (w, h):
-                self.actual_size = (w, h)
-            mapper = self._mapper_for(w, h)
-            face, processed = self.pipe.process(frame, ts)
-            if processed and face is not None and countdown_until is not None and kind == "calibration" \
-                    and countdown_until - ts < SETUP_CALIB_S and self.pipe.tracker.mode == "track":
-                calib_faces.append(face)
-            if processed:
-                det_times.append(ts)
-                offset = mapper.map(face) if face is not None else None
-                if offset is not None:
-                    self._last = offset
-                last = self._last
-                wall_t = time.time() - (time.perf_counter() - ts)
-                if self.publisher is not None and last is not None:
-                    self.publisher.send(wall_t, offset is not None, last.x, last.y, last.z,
-                                        -last.yaw_deg, last.score)
-                state = {"tracking": offset is not None, "latency_ms": (time.perf_counter() - ts) * 1000.0,
-                         "infer_ms": self.pipe.tracker.infer_ms, "mode": self.pipe.tracker.mode}
-                if last is not None:
-                    # image yaw: + = nose toward image right = listener turned to their left
-                    state.update(x=last.x, y=last.y, z=last.z, yaw_deg=-last.yaw_deg, distance=last.distance,
-                                 score=last.score)
-                with self.lock:
-                    self._state.update(state)
-            with self.lock:
-                self._state.update(camera_fps=rate(frame_times), detect_fps=rate(det_times),
-                                   calibrated=mapper.cal.hfov_deg is not None,
-                                   target_fps=self.pipe.rate.target_fps if self.pipe.rate else None)
-            if time.perf_counter() - last_preview > 1 / PREVIEW_FPS:
-                last_preview = time.perf_counter()
-                self._publish_preview(frame, face)
-
-        self.cam.close()
-        self.pipe.close()
-        if self.publisher:
-            self.publisher.close()
+                    self._publish_preview(frame, face)
+        finally:
+            reader.stop()
+            self.cam.close()
+            self.pipe.close()
+            if self.publisher:
+                self.publisher.close()
 
 
 # -------------------------------------------------------------------- web server
