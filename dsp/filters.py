@@ -181,16 +181,18 @@ class EarlyReflections:
 class DualBandCrossover:
     """Complementary 700 Hz low/high splitter (low + high == x) for dual-band AllRAD."""
 
-    def __init__(self, sample_rate: int, crossover_hz: float = 700.0):
+    def __init__(self, sample_rate: int, crossover_hz: float = 700.0, channels: int = 1):
+        self.channels = channels
         self.sos = butter(2, min(crossover_hz, 0.45 * sample_rate) / (0.5 * sample_rate),
                           btype="lowpass", output="sos")
-        self.zi = np.zeros((self.sos.shape[0], 2), dtype=np.float64)
+        shape = (self.sos.shape[0], 2) if channels == 1 else (self.sos.shape[0], 2, channels)
+        self.zi = np.zeros(shape, dtype=np.float64)
 
     def reset(self) -> None:
         self.zi[:] = 0.0
 
     def split(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        lp, self.zi = sosfilt(self.sos, x.astype(np.float64), zi=self.zi)
+        lp, self.zi = sosfilt(self.sos, x.astype(np.float64), axis=0, zi=self.zi)
         low = lp.astype(np.float32)
         high = (x - low).astype(np.float32)
         return low, high

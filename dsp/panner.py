@@ -101,6 +101,11 @@ _MAX_RE_W = np.array([1.0, math.cos(math.pi / 6), math.cos(math.pi / 6),
                       math.cos(math.pi / 3), math.cos(math.pi / 3)])
 
 
+def _allrad_vbap_matrix(mains: np.ndarray, az: np.ndarray, n_spk: int) -> np.ndarray:
+    """(M, n_spk) VBAP mapping from the uniform virtual ring to the physical speakers."""
+    return np.array([_vbap_unit(mains, az, float(phi), n_spk) for phi in _ALLRAD_PHI])
+
+
 def allrad_gains(layout: Layout, reference, obj, spread: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
     """AllRAD-inspired dual-band gains: ``(g_low_basic, g_high_weighted)``.
 
@@ -119,7 +124,7 @@ def allrad_gains(layout: Layout, reference, obj, spread: float = 0.0) -> tuple[n
     distance_gain = float(np.clip(REF_M / max(dist, 0.05), *GAIN_RANGE))
 
     # VBAP matrix for the M virtual speakers -> physical speakers
-    vbap_mat = np.array([_vbap_unit(mains, az, float(phi), len(layout.names)) for phi in _ALLRAD_PHI])
+    vbap_mat = _allrad_vbap_matrix(mains, az, len(layout.names))
     enc = np.array([1.0 / math.sqrt(2), math.cos(target), math.sin(target),
                     math.cos(2 * target), math.sin(2 * target)])
     # Optional order-taper from spread: higher spread softens order-2 sharpness
@@ -207,3 +212,154 @@ def object_delays(layout: Layout, reference, obj, max_haas_s: float = 0.0015) ->
         delays[i] = max_haas_s * 0.5 * (1.0 - cos)
     delays[mains] -= delays[mains].min()
     return delays
+
+
+def scene_matrices(layout: Layout, reference, virtual_positions: np.ndarray,
+                   pan_mode: str = "allrad", spread: float = 0.35) -> tuple[np.ndarray | None, np.ndarray]:
+    """Unit-norm (n_mains, n_mains) panning matrices mapping virtual main speakers onto
+    the physical mains as heard from ``reference``.
+
+    Returns ``(M_low, M_high)`` where ``M_low`` is ``None`` unless ``pan_mode == 'allrad'``.
+    Row ``r`` contains the physical main speaker gains for virtual main ``r`` (ordered by
+    ``np.where(~layout.lfe)[0]``).
+    """
+    ref = np.asarray(reference, dtype=float)
+    mains_idx = np.where(~layout.lfe)[0]
+    n_m = len(mains_idx)
+    if n_m == 0:
+        empty = np.zeros((0, 0), dtype=np.float32)
+        return (empty, empty) if pan_mode == "allrad" else (None, empty)
+
+    spread = float(np.clip(spread, 0.0, 1.0))
+    n_spk = len(layout.names)
+    sorted_m, sorted_az = _sorted_mains(layout, ref)
+    vpos = np.asarray(virtual_positions, dtype=float)
+    vecs = vpos[:, :2] - ref[:2]
+    horiz = np.hypot(vecs[:, 0], vecs[:, 1])
+    targets = np.where(horiz > 1e-6, np.arctan2(vecs[:, 0], vecs[:, 1]), 0.0)
+
+    if pan_mode == "allrad":
+        vbap_mat = _allrad_vbap_matrix(sorted_m, sorted_az, n_spk)[:, mains_idx]  # (16, n_m)
+        order_taper = np.array([1.0, 1.0 - 0.35 * spread, 1.0 - 0.35 * spread,
+                                1.0 - 0.85 * spread, 1.0 - 0.85 * spread])
+        enc = np.column_stack([
+            np.full(n_m, 1.0 / math.sqrt(2)),
+            np.cos(targets), np.sin(targets),
+            np.cos(2 * targets), np.sin(2 * targets),
+        ])
+        w_low = ((enc * order_taper) @ _ALLRAD_B.T) / _ALLRAD_M
+        w_high = np.clip(((enc * (_MAX_RE_W * order_taper)) @ _ALLRAD_B.T) / _ALLRAD_M, 0.0, None)
+        m_low = w_low @ vbap_mat
+        m_high = w_high @ vbap_mat
+        for mat in (m_low, m_high):
+            norms = np.linalg.norm(mat, axis=1, keepdims=True)
+            valid = norms[:, 0] > 1e-9
+            mat[valid] /= norms[valid]
+        return m_low.astype(np.float32), m_high.astype(np.float32)
+
+    m_high = np.zeros((n_m, n_m), dtype=np.float64)
+    if pan_mode == "vbap" or (pan_mode in ("mdap", "dbap") and spread <= 1e-4):
+        for r, tgt in enumerate(targets):
+            m_high[r] = _vbap_unit(sorted_m, sorted_az, float(tgt), n_spk)[mains_idx]
+    elif pan_mode == "mdap":
+        half_arc = spread * (math.pi * 0.5)
+        for r, tgt in enumerate(targets):
+            g = np.zeros(n_spk)
+            for k in (-1.0, -0.5, 0.0, 0.5, 1.0):
+                g += _vbap_unit(sorted_m, sorted_az, float(tgt) + k * half_arc, n_spk)
+            gm = g[mains_idx]
+            norm = float(np.linalg.norm(gm))
+            m_high[r] = gm / norm if norm > 1e-9 else gm
+    else:  # dbap
+        az_mains = np.array([math.atan2(*(layout.positions[i][:2] - ref[:2])) for i in mains_idx])
+        sigma = 0.35 + 1.8 * spread
+        for r, tgt in enumerate(targets):
+            sharp = _vbap_unit(sorted_m, sorted_az, float(tgt), n_spk)[mains_idx]
+            diff = (az_mains - float(tgt) + math.pi) % (2 * math.pi) - math.pi
+            w = np.exp(-0.5 * (diff / sigma) ** 2)
+            w /= max(float(np.linalg.norm(w)), 1e-9)
+            g = (1.0 - spread) * sharp + spread * w
+            norm = float(np.linalg.norm(g))
+            m_high[r] = g / norm if norm > 1e-9 else g
+    return None, m_high.astype(np.float32)
+
+
+class SceneSteerer:
+    """Click-free multichannel spatial scene steerer (AllRAD / MDAP / DBAP / VBAP + Room 3D + Haas).
+
+    Applies the same spatial DSP pipeline as ObjectSource to any multichannel source
+    (file, live input, phantom front, center, surround): re-pans the virtual 5.1 stage
+    onto the physical speakers as the listener moves and turns their head.
+    """
+
+    def __init__(self, sample_rate: int, n_mains: int = 5, channels: int = 6):
+        from .delay import DelayBank
+        from .filters import DualBandCrossover, EarlyReflections
+
+        self.fs = sample_rate
+        self.channels = channels
+        self.n_mains = n_mains
+        self.xover = DualBandCrossover(sample_rate, 700.0, channels=max(1, n_mains))
+        self.delays = DelayBank(channels, 0.01, sample_rate)
+        self.early = EarlyReflections(sample_rate)
+        self._m_high: np.ndarray | None = None
+        self._m_low: np.ndarray | None = None
+
+    def reset(self) -> None:
+        self.xover.reset()
+        self.early.reset()
+        self.delays.set_target(np.zeros(self.channels))
+        self.delays.jump()
+        self._m_high = None
+        self._m_low = None
+
+    def _ensure_mains(self, n_mains: int) -> None:
+        if n_mains != self.n_mains:
+            from .filters import DualBandCrossover
+
+            self.n_mains = n_mains
+            self.xover = DualBandCrossover(self.fs, 700.0, channels=max(1, n_mains))
+            self._m_high = None
+            self._m_low = None
+
+    def process(self, x: np.ndarray, mains_ch: np.ndarray,
+                m_high: np.ndarray, m_low: np.ndarray | None = None,
+                delays_s: np.ndarray | None = None, room_mix: float = 0.0) -> np.ndarray:
+        """Steer 6-channel block ``x`` through smoothed panning matrices, Haas delays, and early reflections."""
+        n = len(x)
+        n_m = len(mains_ch)
+        if n_m == 0:
+            return x
+        self._ensure_mains(n_m)
+        x_m = x[:, mains_ch]
+        low, high = self.xover.split(x_m)
+
+        if self._m_high is None or self._m_high.shape != m_high.shape:
+            self._m_high = m_high.copy()
+            self._m_low = m_low.copy() if m_low is not None else m_high.copy()
+
+        ramp = np.arange(1, n + 1, dtype=np.float32)[:, None] / n
+        if m_low is not None:
+            prev_low = self._m_low if self._m_low is not None else self._m_high
+            out_low = (low @ prev_low) * (1.0 - ramp) + (low @ m_low) * ramp
+            out_high = (high @ self._m_high) * (1.0 - ramp) + (high @ m_high) * ramp
+            y_m = out_low + out_high
+            self._m_low = m_low.copy()
+        else:
+            y_m = (x_m @ self._m_high) * (1.0 - ramp) + (x_m @ m_high) * ramp
+            self._m_low = m_high.copy()
+        self._m_high = m_high.copy()
+
+        y = x.copy()
+        y[:, mains_ch] = y_m.astype(np.float32)
+
+        if delays_s is not None:
+            self.delays.set_target(delays_s)
+        else:
+            self.delays.set_target(np.zeros(self.channels))
+        if delays_s is not None or np.any(self.delays.current > 1e-6):
+            y = self.delays.process(y, 0.002)
+
+        mono = (x_m.sum(axis=1) / math.sqrt(n_m)).astype(np.float32)
+        y = y + self.early.process(mono, room_mix)
+        return y

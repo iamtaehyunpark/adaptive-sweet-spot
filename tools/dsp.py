@@ -70,7 +70,7 @@ def main() -> int:
     ap.add_argument("--list-devices", action="store_true")
     ap.add_argument("--device", help="output device (index or name substring; default: config / system)")
     ap.add_argument("--input", help="input device for --source input")
-    ap.add_argument("--source", default="off", help="off|identify|center|front|surround|clicks|file|input")
+    ap.add_argument("--source", default="off", help="off|identify|speaker|center|front|surround|clicks|file|input|object")
     ap.add_argument("--file", help="sound file (path or name in assets/audio/)")
     ap.add_argument("--mode", choices=["bypass", "static", "tracking"])
     ap.add_argument("--volume", type=float, help="master volume dB (<= 0)")

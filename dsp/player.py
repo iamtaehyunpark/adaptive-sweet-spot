@@ -29,12 +29,23 @@ from .engine import SteeringEngine
 from .filters import UPMIX_MODES, BassManager, Upmixer
 from .listener import ListenerFilter
 from .geometry import SEAT
-from .panner import PAN_MODES, allrad_gains, elevation_deg, mdap_gains, object_delays, spatial_gains, vbap_gains
+from .panner import (
+    PAN_MODES,
+    SceneSteerer,
+    allrad_gains,
+    elevation_deg,
+    mdap_gains,
+    object_delays,
+    scene_matrices,
+    spatial_gains,
+    vbap_gains,
+)
 from .sources import AUDIO_EXTS, CHANNELS, NAMES, FileSource, ObjectSource, Silence, TestSignal
 from .virtual import VirtualSurround
 
 RENDERS = ("auto", "speakers", "virtual", "downmix")
 BASS_MODES = ("off", "auto", "on")
+SCENE_SOURCES = ("file", "input", "front", "center", "surround")
 YAW_TAU_S = 0.08
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -98,6 +109,16 @@ def find_device(name: str | int | None, kind: str) -> int | None:
 
 
 
+def soft_limit(x: np.ndarray, out: np.ndarray, thresh: float = 0.89125) -> None:
+    """Bit-exact linear below ``thresh`` (-1 dBFS), smooth tanh knee into [-1, 1] above."""
+    np.copyto(out, x)
+    ax = np.abs(out)
+    over = ax > thresh
+    if np.any(over):
+        headroom = 1.0 - thresh
+        out[over] = np.sign(out[over]) * (thresh + headroom * np.tanh((ax[over] - thresh) / headroom))
+
+
 def head_to_room(offset, yaw_deg: float) -> np.ndarray:
     """Turn an offset in the listener's head frame (x right, y facing) into the room frame.
 
@@ -134,9 +155,9 @@ class Player:
         self.render = d.get("render", "auto")
         self.upmix = d.get("upmix", "surround")
         self.bass_management = d.get("bass_management", "auto")
-        self.pan_mode = d.get("pan_mode", "allrad")
-        self.pan_spread = float(d.get("pan_spread", 0.35))
-        self.room_reverb = float(d.get("room_reverb", 0.15))
+        self.pan_mode = d.get("pan_mode", "vbap")
+        self.pan_spread = float(d.get("pan_spread", 0.0))
+        self.room_reverb = float(d.get("room_reverb", 0.0))
         self.haas_pan = bool(d.get("haas_pan", False))
         self.elevation_eq = bool(d.get("elevation_eq", True))
         self.loop = True
@@ -149,6 +170,7 @@ class Player:
         self.peaks = np.zeros(CHANNELS)
         self.xruns = 0
         self.blocks = 0
+        self.proc_ms = 0.0
         self.error = ""
         self.msg_age_ms: float | None = None   # camera frame -> applied in the DSP
         self.msg_rate = 0.0
@@ -163,7 +185,7 @@ class Player:
         # audio-rate position smoothing (two cascaded one-pole stages): positions arrive
         # in steps (5-30 per second, manual drags too); stepping the delays makes a tiny
         # pitch chirp per step - heard as ticking. This turns them into a smooth path.
-        self.position_tau_s = float(d.get("position_tau_s", 0.025))
+        self.position_tau_s = float(d.get("position_tau_s", 0.012))
         self._s1: np.ndarray | None = None
         self._s2: np.ndarray | None = None
         self.yaw_deg = 0.0        # smoothed head yaw (virtual surround only; the steering ignores it)
@@ -181,6 +203,7 @@ class Player:
                                        offaxis_full_deg=self.dcfg.get("offaxis_full_deg", 30.0))
         self.upmixer = Upmixer(fs)
         self.bass_manager = BassManager(fs, float(self.dcfg.get("crossover_hz", 80.0)))
+        self.scene_steerer = SceneSteerer(fs, int((~eng.layout.lfe).sum()), CHANNELS)
         return eng
 
     @property
@@ -248,7 +271,7 @@ class Player:
                 path = AUDIO_DIR / path
             if not path or not path.exists():
                 raise ValueError(f"file not found: {file}")
-            src = FileSource(path, loop=self.loop, start_s=start_s)
+            src = FileSource(path, loop=self.loop, start_s=start_s, target_fs=self.engine.fs)
         elif name == "input":
             src = Silence()
             src.name = "input"
@@ -278,6 +301,7 @@ class Player:
         with self.lock:
             self.upmixer.reset()
             self.bass_manager.reset()
+            self.scene_steerer.reset()
             self.source = src
         if hasattr(old, "close"):
             old.close()
@@ -365,7 +389,7 @@ class Player:
                 if len(cm) != CHANNELS or sorted(int(c) for c in cm) != list(range(CHANNELS)):
                     raise ValueError(f"channel_map must be a permutation of 0..{CHANNELS - 1}")
                 self.channel_map = [int(c) for c in cm]
-        for key in ("offaxis_eq", "level_compensation", "predict", "virtual_yaw"):
+        for key in ("offaxis_eq", "level_compensation", "predict", "virtual_yaw", "head_yaw_follow"):
             if key in kw:
                 self.dcfg[key] = bool(kw[key])
                 if key == "predict":
@@ -429,6 +453,7 @@ class Player:
 
     # ------------------------------------------------------------ audio thread
     def _callback(self, *args) -> None:
+        t0 = time.perf_counter()
         if len(args) == 5:
             indata, outdata, frames, _t, status = args
         else:
@@ -439,8 +464,8 @@ class Player:
         self._track()
         with self.lock:
             src = self.source
+            eng = self.engine
             if src.name == "object":
-                eng = self.engine
                 ref = eng.listener if eng.mode == "tracking" else SEAT
                 heard = self.object_heard()
                 gains_low = None
@@ -472,7 +497,20 @@ class Player:
             if self.upmix != "off" and in_ch <= 2 and src.name in ("file", "input"):
                 x = self.upmixer.process(x, in_ch, self.upmix)
 
-            has_lfe = (src.name in ("identify", "speaker", "off")) or (
+            if src.name in SCENE_SOURCES and eng.mode == "tracking":
+                vpos = self.scene_virtual_positions()
+                m_low, m_high = scene_matrices(eng.layout, eng.listener, vpos,
+                                               pan_mode=self.pan_mode, spread=self.pan_spread)
+                delays = None
+                if self.haas_pan:
+                    ahead = eng.listener + head_to_room(np.array([0.0, 1.5, 0.0]), self.head_yaw_deg)
+                    delays = np.zeros(CHANNELS)
+                    delays[eng.layout.channels] = object_delays(eng.layout, eng.listener, ahead)
+                mains_ch = eng.layout.channels[~eng.layout.lfe]
+                x = self.scene_steerer.process(x, mains_ch, m_high, m_low=m_low,
+                                               delays_s=delays, room_mix=self.room_reverb)
+
+            has_lfe = (src.name in ("identify", "speaker", "clicks", "off")) or (
                 src.name in ("file", "input") and in_ch >= 4
             )
             if self.bass_management == "on" or (self.bass_management == "auto" and not has_lfe):
@@ -498,8 +536,9 @@ class Player:
             y[:, :mix.shape[1]] = mix
         elif self.channel_map is not None and out_ch >= CHANNELS:
             y = y[:, self.channel_map]
-        np.clip(y, -1.0, 1.0, out=outdata)
+        soft_limit(y, outdata)
         self.blocks += 1
+        self.proc_ms = (time.perf_counter() - t0) * 1000.0
 
     def _track(self) -> None:
         """Listener target (manual, or newest bridge message -> filter -> prediction),
@@ -530,8 +569,22 @@ class Player:
         yaw_target = 0.0 if self.manual or not self.dcfg.get("virtual_yaw", True) else self._yaw_target
         a_yaw = 1.0 - np.exp(-self.block / (YAW_TAU_S * self.engine.fs))  # yaw is noisier: smooth more
         self.yaw_deg += a_yaw * (yaw_target - self.yaw_deg)
-        head_target = 0.0 if self.manual else self._yaw_target
+        head_target = 0.0 if (self.manual or not self.dcfg.get("head_yaw_follow", False)) else self._yaw_target
         self.head_yaw_deg += a_yaw * (head_target - self.head_yaw_deg)
+
+    def scene_virtual_positions(self) -> np.ndarray:
+        """Room-frame positions of the virtual main speakers carried with the listener
+        (position + head yaw) in Follow mode, or anchored at the physical layout otherwise."""
+        eng = self.engine
+        pos = eng.layout.positions[~eng.layout.lfe]
+        if eng.mode != "tracking" or len(pos) == 0:
+            return pos.copy()
+        rel = pos - SEAT
+        yaw = math.radians(self.head_yaw_deg)
+        c, s = math.cos(yaw), math.sin(yaw)
+        rot_x = rel[:, 0] * c + rel[:, 1] * s
+        rot_y = -rel[:, 0] * s + rel[:, 1] * c
+        return eng.listener + np.column_stack([rot_x, rot_y, rel[:, 2]])
 
     def object_heard(self) -> np.ndarray:
         """Where the sound object is rendered, room frame.
@@ -595,6 +648,7 @@ class Player:
             "level_compensation": self.dcfg.get("level_compensation", True),
             "predict": self.filter.predict,
             "virtual_yaw": self.dcfg.get("virtual_yaw", True), "yaw_deg": round(self.yaw_deg, 1),
+            "head_yaw_follow": bool(self.dcfg.get("head_yaw_follow", False)),
             "slew": self.dcfg.get("slew", 0.002),
             "manual": self.manual,
             "object": [round(float(v), 3) for v in self.object_pos], "object_signal": self.object_signal,
@@ -606,7 +660,7 @@ class Player:
                         "vision_ms": self.msg_age_ms if recent else None,
                         "smoothing_ms": smooth_ms,
                         "motion_to_sound_ms": (self.msg_age_ms + smooth_ms + out_ms) if recent else None,
-                        "proc_ms": self.engine.proc_ms,
+                        "proc_ms": self.proc_ms if self.blocks else self.engine.proc_ms,
                         "cpu": float(self.stream.cpu_load) if self.stream is not None else 0.0},
             "xruns": self.xruns,
             "files": sorted(p.name for p in AUDIO_DIR.glob("*") if p.suffix.lower() in AUDIO_EXTS),

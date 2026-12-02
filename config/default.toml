@@ -96,13 +96,14 @@ udp_port = 9750
 mode = "tracking"           # bypass | static (centered on the seat) | tracking (follows the listener)
 volume_db = -12.0           # master volume at start
 virtual_yaw = true          # virtual surround: speakers stay put when you turn your head (camera yaw)
+head_yaw_follow = false     # Follow mode: false = world-locked translation (natural for TV/music), true = rotate scene with head yaw
 render = "auto"             # auto | speakers (6-ch DAC) | virtual (virtual surround over stereo/headphones) | downmix
 upmix = "surround"          # off | surround (5.1 matrix for stereo/mono) | all
 bass_management = "auto"    # off | auto (route <80 Hz to LFE when source has no LFE) | on
 crossover_hz = 80.0
-pan_mode = "allrad"         # allrad (dual-band Ambisonics) | mdap | dbap | vbap
-pan_spread = 0.35           # 0 = sharpest, >0 = wider multi-speaker energy distribution
-room_reverb = 0.15          # early reflections mix (0..0.5) for 3D depth/externalization
+pan_mode = "vbap"           # vbap (sharpest, real-room optimal) | mdap | allrad | dbap
+pan_spread = 0.0            # 0 = sharpest, >0 = wider multi-speaker energy distribution
+room_reverb = 0.0           # early reflections mix (0..0.5); 0 recommended for real rooms
 haas_pan = false            # optional artistic micro-delays; can color coherent panning
 elevation_eq = true         # heuristic height brightness + distance HF attenuation
 control_port = 9751         # local UDP control (dsp/control.py)
@@ -118,5 +119,5 @@ min_cutoff_hz = 1.5         # One Euro smoothing of the tracked position (still 
 beta = 6.0                  # ... cutoff rises by beta Hz per m/s of head speed
 predict = false             # extrapolate to when the sound is heard: at ~10-30 detections/s the
 max_predict_s = 0.1         #   velocity lags, overshoots when you stop (+~200 ms settling) - off
-position_tau_s = 0.025      # audio-rate smoothing of the position steps (no ticking when moving)
+position_tau_s = 0.012      # audio-rate smoothing of the position steps (~24 ms, no ticking when moving)
 input_device = ""           # for the "input" source (live pass-through), e.g. "BlackHole"

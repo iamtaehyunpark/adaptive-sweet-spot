@@ -581,3 +581,194 @@ def test_reflection_bypass_does_not_replay_old_audio():
     room.process(np.ones(2048, np.float32), mix=0.2)
     assert np.allclose(room.process(np.zeros(FS, np.float32), mix=0), 0)
     assert np.max(np.abs(room.process(np.zeros(2048, np.float32), mix=0.2))) < 1e-8
+
+
+def test_file_source_resamples_to_target_fs(tmp_path):
+    import soundfile as sf
+    from dsp.sources import FileSource
+
+    src_fs = 44100
+    f0 = 1000.0
+    t = np.arange(src_fs) / src_fs
+    path = tmp_path / "tone_44k.wav"
+    sf.write(path, (0.3 * np.sin(2 * math.pi * f0 * t)).astype(np.float32)[:, None], src_fs, subtype="FLOAT")
+
+    src = FileSource(path, loop=False, target_fs=FS)
+    try:
+        assert src.fs == FS
+        assert src.info()["file_rate"] == src_fs
+        assert src.duration_s == pytest.approx(1.0, abs=0.01)
+        _wait_for(lambda: src._buffered >= 4096)
+        y = src.read(4096)[:, 2]  # mono -> FC
+        # Dominant frequency at target_fs=48000 must still be 1000 Hz (no pitch shift)
+        freqs = np.fft.rfftfreq(len(y), 1.0 / FS)
+        peak_hz = freqs[int(np.argmax(np.abs(np.fft.rfft(y))))]
+        assert peak_hz == pytest.approx(f0, abs=20.0)
+        src.seek(0.5)
+        assert src.info()["position_s"] == pytest.approx(0.5, abs=0.05)
+    finally:
+        src.close()
+
+
+def test_scene_matrices_identity_at_seat_and_rotates_with_head_yaw():
+    from dsp.panner import PAN_MODES, scene_matrices
+
+    lay = Layout.from_config(SPEAKERS)
+    mains = ~lay.lfe
+    pos = lay.positions[mains]
+
+    # At seat with no rotation, VBAP is exact identity
+    m_low, m_high = scene_matrices(lay, (0, 0, 0), pos, pan_mode="vbap", spread=0.0)
+    assert m_low is None
+    assert np.allclose(m_high, np.eye(len(pos)), atol=1e-6)
+
+    # All pan modes produce unit-norm rows
+    for mode in PAN_MODES:
+        ml, mh = scene_matrices(lay, (0, 0, 0), pos, pan_mode=mode, spread=0.35)
+        assert np.allclose(np.linalg.norm(mh, axis=1), 1.0, atol=1e-5)
+        if mode == "allrad":
+            assert ml is not None
+            assert np.allclose(np.linalg.norm(ml, axis=1), 1.0, atol=1e-5)
+
+    # Rotate virtual scene +30 deg right: virtual FC (0 deg) lands on physical FR (+30 deg)
+    yaw = math.radians(30.0)
+    c, s = math.cos(yaw), math.sin(yaw)
+    rotated = np.column_stack([pos[:, 0] * c + pos[:, 1] * s, -pos[:, 0] * s + pos[:, 1] * c, pos[:, 2]])
+    _, mh_rot = scene_matrices(lay, (0, 0, 0), rotated, pan_mode="vbap", spread=0.0)
+    main_names = [n for n, is_lfe in zip(lay.names, lay.lfe) if not is_lfe]
+    fc_idx, fr_idx = main_names.index("FC"), main_names.index("FR")
+    assert mh_rot[fc_idx, fr_idx] == pytest.approx(1.0, abs=1e-5)
+
+
+def test_file_source_follows_listener_position_and_head_yaw(tmp_path):
+    from types import SimpleNamespace
+    import soundfile as sf
+    from dsp.player import Player
+
+    path = tmp_path / "mono_44k.wav"
+    t = np.arange(44100) / 44100
+    sf.write(path, (0.3 * np.sin(2 * math.pi * 600 * t)).astype(np.float32)[:, None], 44100, subtype="FLOAT")
+
+    cfg = {
+        "audio": {"sample_rate": FS, "block_size": 128, "device": "test"},
+        "speakers": SPEAKERS,
+        "dsp": {**DCFG, "mode": "tracking", "upmix": "off", "bass_management": "off",
+                "pan_mode": "vbap", "pan_spread": 0.0, "room_reverb": 0.0,
+                "render": "speakers", "volume_db": 0.0},
+    }
+    player = Player(cfg)
+    status = SimpleNamespace(output_underflow=False, input_overflow=False)
+    try:
+        player.set_source("file", str(path))
+        assert player.source.fs == FS  # resampled to engine rate without restarting stream
+        _wait_for(lambda: player.source._buffered >= 4096)
+
+        # Turn head +30 deg right: virtual FC (0 deg) should steer onto physical FR (+30 deg, ch 1)
+        player.engine.set_listener((0.0, 0.0, 0.0))
+        player.head_yaw_deg = 30.0
+        out = np.zeros((128, 6), np.float32)
+        for _ in range(8):
+            player._callback(out, 128, None, status)
+        assert np.abs(out[:, 1]).max() > 0.1  # FR active
+        assert np.abs(out[:, 2]).max() < 0.01  # FC silent
+
+        # Static mode: stays on FC (ch 2), ignores head yaw
+        player.engine.set_mode("static")
+        for _ in range(8):
+            player._callback(out, 128, None, status)
+        assert np.abs(out[:, 2]).max() > 0.1
+        assert np.abs(out[:, 1]).max() < 0.01
+    finally:
+        player.source.close()
+
+
+def test_phantom_front_follows_head_yaw_in_tracking_mode():
+    from types import SimpleNamespace
+    from dsp.player import Player
+
+    cfg = {
+        "audio": {"sample_rate": FS, "block_size": 128, "device": "test"},
+        "speakers": SPEAKERS,
+        "dsp": {**DCFG, "mode": "tracking", "bass_management": "off",
+                "pan_mode": "allrad", "pan_spread": 0.35, "room_reverb": 0.15,
+                "render": "speakers", "volume_db": -6.0},
+    }
+    player = Player(cfg)
+    player.set_source("front")
+    status = SimpleNamespace(output_underflow=False, input_overflow=False)
+
+    # Head turned +40 deg right: energy shifts rightward (FR + SR > FL + SL)
+    player.engine.set_listener((0.0, 0.0, 0.0))
+    player.head_yaw_deg = 40.0
+    out = np.zeros((128, 6), np.float32)
+    blocks = []
+    for _ in range(16):
+        player._callback(out, 128, None, status)
+        blocks.append(out.copy())
+    y = np.concatenate(blocks, axis=0)
+    right_e = float(np.mean(y[:, 1] ** 2 + y[:, 5] ** 2))
+    left_e = float(np.mean(y[:, 0] ** 2 + y[:, 4] ** 2))
+    assert right_e > left_e * 1.5
+    assert player.proc_ms < 10.0  # fast real-time callback
+
+
+def test_clicks_excludes_auto_bass_management():
+    from types import SimpleNamespace
+    from dsp.player import Player
+
+    cfg = {
+        "audio": {"sample_rate": FS, "block_size": 128, "device": "test"},
+        "speakers": SPEAKERS,
+        "dsp": {**DCFG, "mode": "static", "bass_management": "auto",
+                "render": "speakers", "volume_db": 0.0},
+    }
+    player = Player(cfg)
+    player.set_source("clicks")
+    out = np.zeros((128, 6), np.float32)
+    status = SimpleNamespace(output_underflow=False, input_overflow=False)
+    for _ in range(10):
+        player._callback(out, 128, None, status)
+        assert np.allclose(out[:, 3], 0.0)  # LFE stays clean for mic alignment clicks
+
+
+def test_soft_limit_linear_below_threshold_and_bounded_above():
+    from dsp.player import soft_limit
+
+    x = np.array([-3.0, -1.1, -0.95, -0.89, -0.2, 0.0, 0.2, 0.89, 0.95, 1.1, 3.0], dtype=np.float32)
+    out = np.empty_like(x)
+    soft_limit(x, out)
+    # Bit-exact linear below -1 dBFS (~0.89125)
+    assert np.array_equal(out[3:8], x[3:8])
+    # Bounded in [-1, 1] and smooth monotonic compression through the knee
+    assert np.all(np.abs(out) <= 1.0)
+    assert 0.89 < out[8] < out[9] < 1.0
+    assert -1.0 < out[1] < out[2] < -0.89
+
+
+def test_head_yaw_follow_toggle_controls_scene_rotation():
+    from types import SimpleNamespace
+    from dsp.player import Player
+    from interface.bridge import ListenerMessage
+
+    class StubRx:
+        def __init__(self, msg):
+            self.msg = msg
+
+        def latest(self):
+            return self.msg
+
+    msg = ListenerMessage(seq=1, t=100.0, tracking=True, x=0.0, y=0.0, z=0.0, yaw_deg=45.0, confidence=0.95)
+    cfg = {
+        "audio": {"sample_rate": FS, "block_size": 128, "device": "test"},
+        "speakers": SPEAKERS,
+        "dsp": {**DCFG, "mode": "tracking", "head_yaw_follow": False, "render": "speakers"},
+    }
+    player = Player(cfg, receiver=StubRx(msg))
+    for _ in range(100):
+        player._track()
+    assert abs(player.head_yaw_deg) < 1e-6  # world-locked when head_yaw_follow=False
+
+    player.set(head_yaw_follow=True)
+    for _ in range(200):
+        player._track()
+    assert player.head_yaw_deg == pytest.approx(45.0, abs=1.0)  # rotates when enabled

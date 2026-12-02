@@ -499,9 +499,10 @@ function rayData() {
     const v = [s.position[0] - L[0], s.position[1] - L[1], s.position[2] - L[2]];
     const dist = Math.max(Math.hypot(...v), 0.05);
     const active = s.peak_db > -70;
+    const out_db = active ? s.peak_db : s.gain_db;
     return { ...s, dist, active, travel_ms: (dist / SOUND) * 1000,
       arrival_ms: s.delay_ms + (dist / SOUND) * 1000,
-      level_db: s.gain_db - 20 * Math.log10(dist),  // relative level at your head (1/d + DSP gain)
+      level_db: out_db - 20 * Math.log10(dist),  // live relative level at your head (1/d + actual speaker output)
       dir: [v[0] / Math.hypot(v[0], v[1]), v[1] / Math.hypot(v[0], v[1])] };
   });
   const used = rows.filter((r) => r.active && !r.lfe);
@@ -829,6 +830,8 @@ $('camApply').addEventListener('click', () => {
 // ---------------------------------------------------------------- sound (DSP)
 let dspState = null;
 let filesKey = '';
+let dspRowsKey = '';
+let dspRowEls = new Map();
 let manualPos = [0, 0, 0];
 let manualSendT = 0;
 
@@ -900,6 +903,7 @@ function updateSound(d) {
     $('roomReverb').value = d.room_reverb;
     $('roomReverbV').textContent = `${Math.round(d.room_reverb * 100)}%`;
   }
+  $('optHeadYaw').checked = !!d.head_yaw_follow;
   $('optHaas').checked = !!d.haas_pan;
   $('optElevation').checked = !!d.elevation_eq;
   if (document.activeElement !== $('vol')) { $('vol').value = d.volume_db; $('volV').textContent = `${d.volume_db.toFixed(0)} dB`; }
@@ -907,25 +911,64 @@ function updateSound(d) {
   if (document.activeElement !== $('slewSel')) $('slewSel').value = String(d.slew);
   if (document.activeElement !== $('outSel') && $('outSel').options.length) $('outSel').value = d.output ?? '';
 
-  $('dspRows').innerHTML = d.speakers.map((s) => {
+  const spkKey = d.speakers.map((s) => s.name).join(',');
+  if (spkKey !== dspRowsKey) {
+    dspRowsKey = spkKey;
+    dspRowEls = new Map();
+    const tbody = $('dspRows');
+    tbody.innerHTML = '';
+    for (const s of d.speakers) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `<td class="name"><span class="swatch" style="background:${hex(COLORS[s.name] ?? 0xffffff)}"></span>${s.name}</td>`
+        + `<td class="ro" data-c="dist"></td><td class="ro" data-c="delay"></td>`
+        + `<td class="ro" data-c="gain"></td><td class="ro" data-c="shelf"></td>`
+        + `<td><div class="outcell"><div class="meter"><i data-c="bar"></i></div><span class="ro outdb" data-c="db"></span></div></td>`
+        + `<td style="white-space:nowrap">`
+        + `<button data-spk-test="${s.name}" title="test ${s.name}" style="padding:1px 5px;font-size:11px">&#9654;</button>`
+        + `<button data-spk-mute="${s.name}" title="mute ${s.name}" style="padding:1px 5px;font-size:11px;margin-left:2px">M</button>`
+        + `<button data-spk-solo="${s.name}" title="solo ${s.name}" style="padding:1px 5px;font-size:11px;margin-left:2px">S</button>`
+        + `</td>`;
+      tbody.appendChild(tr);
+      dspRowEls.set(s.name, {
+        tr,
+        dist: tr.querySelector('[data-c="dist"]'),
+        delay: tr.querySelector('[data-c="delay"]'),
+        gain: tr.querySelector('[data-c="gain"]'),
+        shelf: tr.querySelector('[data-c="shelf"]'),
+        meter: tr.querySelector('.meter'),
+        bar: tr.querySelector('[data-c="bar"]'),
+        db: tr.querySelector('[data-c="db"]'),
+        test: tr.querySelector('[data-spk-test]'),
+        mute: tr.querySelector('[data-spk-mute]'),
+        solo: tr.querySelector('[data-spk-solo]'),
+      });
+    }
+  }
+  for (const s of d.speakers) {
+    const el = dspRowEls.get(s.name);
+    if (!el) continue;
     const pct = Math.max(0, Math.min(100, (s.peak_db + 60) / 60 * 100));
     const testing = d.source === 'speaker' && d.test_speaker === s.name;
-    return `<tr class="${s.name === info.current ? 'active' : ''}"><td class="name"><span class="swatch" style="background:${hex(COLORS[s.name] ?? 0xffffff)}"></span>${s.name}</td>`
-      + `<td class="ro">${s.distance_m.toFixed(2)} m</td><td class="ro">${s.delay_ms.toFixed(2)} ms</td>`
-      + `<td class="ro">${dB(s.gain_db)}</td><td class="ro">${s.shelf_db ? dB(s.shelf_db) : '–'}</td>`
-      + `<td><div class="meter" title="${s.peak_db.toFixed(0)} dBFS"><i style="width:${pct}%;background:${s.peak_db > -1 ? '#c92a2a' : '#2f9e44'}"></i></div></td>`
-      + `<td style="white-space:nowrap">`
-      + `<button data-spk-test="${s.name}" class="${testing ? 'on' : ''}" title="test ${s.name}" style="padding:1px 5px;font-size:11px">&#9654;</button>`
-      + `<button data-spk-mute="${s.name}" class="${s.muted ? 'on' : ''}" title="mute ${s.name}" style="padding:1px 5px;font-size:11px;margin-left:2px">M</button>`
-      + `<button data-spk-solo="${s.name}" class="${s.solo ? 'on' : ''}" title="solo ${s.name}" style="padding:1px 5px;font-size:11px;margin-left:2px">S</button>`
-      + `</td></tr>`;
-  }).join('');
+    el.tr.classList.toggle('active', s.name === info.current);
+    el.dist.textContent = `${s.distance_m.toFixed(2)} m`;
+    el.delay.textContent = `${s.delay_ms.toFixed(2)} ms`;
+    el.gain.textContent = dB(s.gain_db);
+    el.shelf.textContent = s.shelf_db ? dB(s.shelf_db) : '–';
+    el.meter.title = `${s.peak_db.toFixed(1)} dBFS`;
+    el.bar.style.width = `${pct}%`;
+    el.bar.style.background = s.peak_db > -1 ? '#c92a2a' : '#2f9e44';
+    el.db.textContent = s.peak_db > -70 ? `${s.peak_db.toFixed(0)} dB` : '–';
+    el.test.classList.toggle('on', testing);
+    el.mute.classList.toggle('on', !!s.muted);
+    el.solo.classList.toggle('on', !!s.solo);
+  }
 
   const L = d.latency;
   const ms = (v) => (v == null ? '–' : `${v.toFixed(1)} ms`);
   const total = L.motion_to_sound_ms;
   $('latBox').innerHTML = `<div>sound center</div><div>${d.mode === 'static' ? 'seat' : d.listener.map((v) => fmt(v)).join(', ') + ' m'}${d.manual ? ' (manual)' : ''}</div>`
-    + (d.active_render === 'virtual' ? `<div>head yaw (virtual)</div><div>${d.virtual_yaw ? `${fmt(d.yaw_deg, 0)}&deg;` : 'off'}</div>` : '')
+    + (d.mode === 'tracking' || d.active_render === 'virtual'
+      ? `<div>head yaw</div><div>${d.manual ? '0&deg; (manual)' : `${fmt(d.head_yaw_deg ?? d.yaw_deg ?? 0, 0)}&deg;`}</div>` : '')
     + `<div>tracking input</div><div>${d.manual ? 'manual' : d.bridge.age_ms == null ? 'no recent messages' : `${d.bridge.rate.toFixed(0)} msg/s${d.bridge.tracking ? '' : ' (face lost: holding)'}`}</div>`
     + `<div>camera &rarr; DSP</div><div>${ms(L.vision_ms)}</div>`
     + `<div>smoothing</div><div>${ms(L.smoothing_ms)} <span class="muted">(no ticking when moving)</span></div>`
@@ -947,13 +990,21 @@ const fileStart = () => {  // "m:ss" or seconds
   const v = b === undefined ? parseFloat(a) : parseInt(a, 10) * 60 + parseFloat(b);
   return Number.isFinite(v) ? v : 0;
 };
-const playFile = () => dsp(dspState?.source === 'object'
-  ? { source: 'object', object_signal: 'file', file: $('fileSel').value, start_s: fileStart() }
-  : { source: 'file', file: $('fileSel').value, start_s: fileStart() });
+const selectedFile = () => $('fileSel').value || dspState?.files?.[0] || '';
+const playFile = () => {
+  const f = selectedFile();
+  if (!f) { $('dspWarn').hidden = false; $('dspWarn').textContent = 'No audio files yet - click "+ File" to upload one.'; return; }
+  dsp(dspState?.source === 'object'
+    ? { source: 'object', object_signal: 'file', file: f, start_s: fileStart() }
+    : { source: 'file', file: f, start_s: fileStart() });
+};
 $('srcSel').addEventListener('change', () => {
   const source = $('srcSel').value;
-  if (source === 'file') dsp({ source: 'file', file: $('fileSel').value, start_s: fileStart() });
-  else if (source === 'object') dsp({ source, object_signal: 'bursts', object: objectPos });
+  if (source === 'file') {
+    const f = selectedFile();
+    if (!f) { $('dspWarn').hidden = false; $('dspWarn').textContent = 'No audio files yet - click "+ File" to upload one.'; $('audioUpload').click(); return; }
+    dsp({ source: 'file', file: f, start_s: fileStart() });
+  } else if (source === 'object') dsp({ source, object_signal: 'bursts', object: objectPos });
   else dsp({ source });
 });
 $('fileSel').addEventListener('change', playFile);
@@ -983,6 +1034,7 @@ $('audioUpload').addEventListener('change', async (e) => {
     $('uploadBtn').disabled = false;
   }
 });
+$('optHeadYaw').addEventListener('change', (e) => dsp({ head_yaw_follow: e.target.checked }));
 $('optHaas').addEventListener('change', (e) => dsp({ haas_pan: e.target.checked }));
 $('optElevation').addEventListener('change', (e) => dsp({ elevation_eq: e.target.checked }));
 $('playPause').addEventListener('click', () => {
@@ -1133,8 +1185,13 @@ function setObject(p, force = false) {
 }));
 $('objSig').addEventListener('change', () => {
   const sig = $('objSig').value;
-  dsp(sig === 'file' ? { object_signal: sig, source: 'object', file: $('fileSel').value, start_s: fileStart() }
-    : { object_signal: sig, source: 'object' });
+  if (sig === 'file') {
+    const f = selectedFile();
+    if (!f) { $('dspWarn').hidden = false; $('dspWarn').textContent = 'No audio files yet - click "+ File" to upload one.'; $('audioUpload').click(); return; }
+    dsp({ object_signal: sig, source: 'object', file: f, start_s: fileStart() });
+  } else {
+    dsp({ object_signal: sig, source: 'object' });
+  }
 });
 
 let orbitTimer = null;

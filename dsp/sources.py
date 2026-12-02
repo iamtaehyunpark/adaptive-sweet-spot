@@ -19,6 +19,7 @@ Test signals for the milestones:
 
 from __future__ import annotations
 
+import math
 import threading
 from collections import deque
 from pathlib import Path
@@ -111,27 +112,39 @@ class TestSignal:
 
 
 class FileSource:
-    """Streams a sound file from a reader thread (no disk access in the audio callback)."""
+    """Streams a sound file from a reader thread (no disk access in the audio callback).
+
+    When ``target_fs`` is provided and differs from the file's native sample rate, chunks
+    are polyphase-resampled on the background reader thread so the audio stream never has
+    to stop/reopen or fail on DACs that only accept 48 kHz.
+    """
 
     CHUNK = 4096
 
-    def __init__(self, path: str | Path, loop: bool = True, start_s: float = 0.0):
+    def __init__(self, path: str | Path, loop: bool = True, start_s: float = 0.0,
+                 target_fs: int | None = None):
         import soundfile as sf
 
         self.path = Path(path)
         self.name = "file"
         self._file = sf.SoundFile(str(self.path))
-        self.fs = self._file.samplerate
+        self.file_rate = int(self._file.samplerate)
+        self.fs = int(target_fs) if target_fs else self.file_rate
+        g = math.gcd(self.fs, self.file_rate)
+        self._up = self.fs // g
+        self._down = self.file_rate // g
+        self._resample = self._up != self._down
         self.file_channels = self._file.channels
-        self.total_frames = int(self._file.frames)
-        if self.total_frames == 0 or self.file_channels not in (1, 2, 6):
+        self._file_frames = int(self._file.frames)
+        if self._file_frames == 0 or self.file_channels not in (1, 2, 6):
             self._file.close()
             raise ValueError("audio must be non-empty mono, stereo, or 6-channel 5.1 (FL FR FC LFE SL SR)")
-        self.duration_s = self.total_frames / self.fs
+        self.duration_s = self._file_frames / self.file_rate
+        self.total_frames = int(round(self._file_frames * self.fs / self.file_rate)) if self._resample else self._file_frames
         self.start_s = max(0.0, min(float(start_s), max(0.0, self.duration_s - 0.1)))
-        start_frame = int(self.start_s * self.fs)
-        self._file.seek(start_frame)
-        self.position_frames = start_frame
+        start_file_frame = int(self.start_s * self.file_rate)
+        self._file.seek(start_file_frame)
+        self.position_frames = int(round(self.start_s * self.fs))
         self._seek_frame: int | None = None
         self._loop = bool(loop)
         self.paused = False
@@ -189,6 +202,9 @@ class FileSource:
         self._need.set()
 
     def _reader(self) -> None:
+        resample_poly = None
+        if self._resample:
+            from scipy.signal import resample_poly
         while self._running:
             self._need.wait(0.2)
             self._need.clear()
@@ -197,20 +213,28 @@ class FileSource:
                     seek_to = self._seek_frame
                     self._seek_frame = None
                 if seek_to is not None:
-                    self._file.seek(seek_to)
+                    src_frame = min(self._file_frames, int(round(seek_to * self.file_rate / self.fs))) \
+                        if self._resample else min(self._file_frames, seek_to)
+                    self._file.seek(src_frame)
                 x = self._file.read(self.CHUNK, dtype="float32", always_2d=True)
+                if len(x) > 0:
+                    chunk = self._to6(x)
+                    if self._resample:
+                        chunk = resample_poly(chunk, self._up, self._down, axis=0).astype(np.float32)
+                else:
+                    chunk = None
                 with self._lock:
                     if self._seek_frame is not None:
                         continue  # discard stale read if seek happened concurrently
-                    if len(x) == 0:
+                    if chunk is None:
                         if not self.loop:
                             self._eof = True
                             self.ended = self._buffered == 0
                             break
                         self._file.seek(0)
                         continue
-                    self._chunks.append(self._to6(x))
-                    self._buffered += len(x)
+                    self._chunks.append(chunk)
+                    self._buffered += len(chunk)
 
     def read(self, n: int) -> np.ndarray:
         out = np.zeros((n, CHANNELS), np.float32)
@@ -237,7 +261,7 @@ class FileSource:
         return out
 
     def info(self) -> dict:
-        return {"file": self.path.name, "file_channels": self.file_channels, "file_rate": self.fs,
+        return {"file": self.path.name, "file_channels": self.file_channels, "file_rate": self.file_rate,
                 "start_s": self.start_s, "position_s": round(self.position_frames / self.fs, 2),
                 "duration_s": round(self.duration_s, 2), "paused": self.paused, "loop": self.loop,
                 "ended": self.ended}
@@ -265,7 +289,7 @@ class ObjectSource:
         self.fs = fs
         self.pos = 0
         self.noise = pink_noise(fs * 8, fs, seed=3) * 2.0  # -14 dBFS: a single source, not 5
-        self.file = FileSource(file, start_s=start_s) if signal == "file" else None
+        self.file = FileSource(file, start_s=start_s, target_fs=fs) if signal == "file" else None
         if self.file is not None:
             self.fs = self.file.fs
         self.gains = np.zeros(CHANNELS)
