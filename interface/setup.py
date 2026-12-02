@@ -85,9 +85,11 @@ def run_depth(capture: Path, log: Callable[[str], None] = print, depth_cfg: dict
     if model == "moge2-onnx":
         if not onnx_path.exists():
             raise SetupError(f"{onnx_path} missing - export with tools/export_models.py moge2")
-        log(f"depth: running MoGe-2 ONNX ({onnx_path.name}, {frames} frames)...")
+        qnn_backend = dcfg.get("qnn_backend", "htp")
+        log(f"depth: running MoGe-2 ONNX ({onnx_path.name}, {frames} frames, {qnn_backend})...")
         cmd = [sys.executable, "-W", "ignore", str(ROOT / "tools" / "depth_infer.py"), "moge2-onnx",
-               str(capture), "--onnx", str(onnx_path), "--frames", str(frames), "--output", str(npz)]
+               str(capture), "--onnx", str(onnx_path), "--frames", str(frames),
+               "--qnn-backend", qnn_backend, "--output", str(npz)]
     else:
         if not MOGE_PYTHON.exists():
             raise SetupError(f"{MOGE_PYTHON} missing - set up the MoGe-2 env (README, Milestone 3.2b)")

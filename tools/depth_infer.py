@@ -103,24 +103,13 @@ def run_moge2(frames, device, model_id: str, resolution_level: int = 9):
 
 
 def run_moge2_onnx(frames, onnx_path: Path, qnn_backend: str = "htp"):
-    """Run an exported MoGe-2 ONNX model via ONNX Runtime (QNN HTP NPU when available)."""
-    import onnxruntime as ort
-    from vision.detector import _find_qnn_lib
+    """Run an exported MoGe-2 ONNX model via ONNX Runtime (QNN HTP/GPU when available)."""
+    from vision.detector import create_onnx_session
 
     if not onnx_path.exists():
         raise SystemExit(f"ONNX model not found: {onnx_path} (export with tools/export_models.py moge2)")
 
-    avail = ort.get_available_providers()
-    providers: list = []
-    if qnn_backend != "cpu" and "QNNExecutionProvider" in avail:
-        opts: dict[str, str] = {"htp_performance_mode": "burst"}
-        lib_path = _find_qnn_lib("libQnnHtp.so" if qnn_backend == "htp" else "libQnnGpu.so")
-        if lib_path:
-            opts["backend_path"] = lib_path
-        providers.append(("QNNExecutionProvider", opts))
-    providers.append("CPUExecutionProvider")
-
-    sess = ort.InferenceSession(str(onnx_path), providers=providers)
+    sess = create_onnx_session(onnx_path, qnn_backend=qnn_backend)
     active = sess.get_providers()[0]
     print(f"moge2-onnx: provider={active}, model={onnx_path.name}")
 

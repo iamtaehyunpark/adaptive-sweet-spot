@@ -10,18 +10,32 @@ DEFAULT_CONFIG = CONFIG_DIR / "default.toml"
 ROOM_FILE = CONFIG_DIR / "room.json"  # written by tools/room_setup.py
 
 
+def _deep_merge(base: dict, override: dict) -> dict:
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            _deep_merge(base[k], v)
+        else:
+            base[k] = v
+    return base
+
+
 def load_config(path: str | Path | None = None, room: bool | None = None) -> dict:
-    """Load a TOML config; defaults to config/local.toml if present, else default.toml.
+    """Load a TOML config; merges config/local.toml over default.toml when present.
 
     Speaker positions placed in the room setup (config/room.json) replace the
     configured ones. ``room`` defaults to True only when ``path`` is not given.
     """
+    with open(DEFAULT_CONFIG, "rb") as f:
+        cfg = tomllib.load(f)
     if path is None:
         local = CONFIG_DIR / "local.toml"
-        path = local if local.exists() else DEFAULT_CONFIG
+        if local.exists():
+            with open(local, "rb") as f:
+                _deep_merge(cfg, tomllib.load(f))
         room = True if room is None else room
-    with open(path, "rb") as f:
-        cfg = tomllib.load(f)
+    elif Path(path).resolve() != DEFAULT_CONFIG.resolve():
+        with open(path, "rb") as f:
+            _deep_merge(cfg, tomllib.load(f))
     if room and ROOM_FILE.exists():
         data = json.loads(ROOM_FILE.read_text())
         placed = {s["name"]: s for s in data.get("speakers", [])}
